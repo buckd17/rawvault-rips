@@ -54,7 +54,7 @@ Apple Pay and Google Pay appear in Stripe Checkout when the domain and the devic
 
 ## Webhooks
 
-- `POST /api/stripe` — `checkout.session.completed` (Pro, pack, deposit, card sale), `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.paid`, `invoice.payment_failed`, `account.updated`. `charge.dispute.created` is not handled; deposits use the 7-day hold.
+- `POST /api/stripe` — `checkout.session.completed` (Pro, pack, deposit, card sale), `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.paid`, `invoice.payment_failed`, `account.updated`, `charge.dispute.created`, `charge.dispute.closed`. A win unfreezes funds back to pending or withdrawable. A loss reverses the credited amounts and marks the platform fee reversed. Deposits still use a 7-day hold.
 - `POST /api/whop` — `membership.activated`, `membership.deactivated`, `membership.updated` (and `went_valid` / `went_invalid`). Signature is Standard Webhooks over the raw body.
 
 Use the deployed origin, for example `https://<host>/api/stripe`.
@@ -65,9 +65,9 @@ Use the deployed origin, for example `https://<host>/api/stripe`.
 
 ## Still open
 
-- PWA manifest, service worker, and `assetlinks.json` are not in this tree yet. `assetlinks` SHA-256 must replace `REPLACE_WITH_SHA256` when that file is added.
+- The installable shell is `public/manifest.webmanifest`, `public/sw.js`, and `public/offline.html`. Android App Links still need the real SHA-256 in place of `REPLACE_WITH_SHA256`.
 - Single-card listings are at `/listings`. A verified unlocked vault card can be listed at a fixed price up to the top sold raw comp. Checkout uses `metadata.kind=card`. Wallet balance pays first. Tracking on the sale releases the 90/10 split.
-- `charge.dispute.created` freezes the related deposit, released earnings, and pending sale so they cannot be spent or withdrawn. `charge.dispute.closed` is not handled, so a won dispute stays frozen until that is added.
+- `charge.dispute.closed` restores a win and reverses a loss. `public/.well-known/assetlinks.json` uses package `me.grok.rawvaultrips` and the fingerprint placeholder `REPLACE_WITH_SHA256`.
 - eBay Marketplace Insights (sold comps) is not called. Browse listings are asking prices and are excluded from the value band.
 - `payoutProfit` does not move cash. Git history may still contain an older owner email and a Cash App tag; they are not in the current tree.
 - Randomized paid packs, Connect KYC, and sales tax need a legal pass.

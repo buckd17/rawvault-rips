@@ -1,4 +1,5 @@
 import type { Sql } from "@/lib/db";
+import { disputeCloseAction } from "@/lib/rawvault/dispute-outcome";
 
 function n(v: unknown) {
   const x = typeof v === "number" ? v : Number(v);
@@ -80,7 +81,8 @@ async function freezeSale(sql: Sql, sellerId: string, buyerId: string, orderId: 
   `;
   if (returned[0]) await noteFreeze(sql, buyerId, n(returned[0].amount_cents), "return", orderId, chargeId, false);
   await sql`
-    update house_profit set status = 'frozen'
+    update house_profit
+    set prior_status = status, status = 'frozen'
     where ref_id = ${orderId} and status in ('pending', 'held')
   `;
 }
@@ -134,5 +136,100 @@ export async function freezeDisputedCharge(
         }
       }
     }
+  }
+}
+
+type FreezeRow = {
+  id: string;
+  user_id: string;
+  amount_cents: number;
+  kind: string;
+  ref_id: string;
+  blocks_release: boolean;
+};
+
+function on(v: unknown) {
+  return v === true || v === "t" || v === "true" || v === 1;
+}
+
+async function unfreezeRow(sql: Sql, row: FreezeRow) {
+  if (!on(row.blocks_release)) {
+    await sql`
+      update wallets set frozen_cents = greatest(0, frozen_cents - ${n(row.amount_cents)})
+      where user_id = ${row.user_id}
+    `;
+  }
+  await sql`
+    update house_profit
+    set status = prior_status, prior_status = ''
+    where ref_id = ${row.ref_id} and status = 'frozen' and prior_status in ('pending', 'held')
+  `;
+  await sql`delete from wallet_freezes where id = ${row.id}`;
+}
+
+async function reverseRow(sql: Sql, row: FreezeRow) {
+  const cents = n(row.amount_cents);
+  const ref = `${row.kind}:${row.ref_id}`;
+  const inserted = await sql<{ id: string }>`
+    insert into wallet_ledger (id, user_id, bucket, amount_cents, kind, ref_id, note)
+    values (${crypto.randomUUID()}, ${row.user_id}, 'wallet', ${-cents}, 'dispute_loss', ${ref}, 'Dispute lost')
+    on conflict (user_id, kind, ref_id) do nothing
+    returning id
+  `;
+  if (inserted[0]) {
+    if (on(row.blocks_release)) {
+      await sql`
+        update wallets set pending_cents = greatest(0, pending_cents - ${cents})
+        where user_id = ${row.user_id}
+      `;
+    } else if (row.kind === "deposit") {
+      await sql`update wallet_holds set amount_cents = 0 where ref_id = ${row.ref_id}`;
+      await sql`
+        update wallets
+        set balance_cents = greatest(0, balance_cents - ${cents}),
+            held_cents = greatest(0, held_cents - ${cents}),
+            frozen_cents = greatest(0, frozen_cents - ${cents})
+        where user_id = ${row.user_id}
+      `;
+    } else {
+      await sql`
+        update wallets
+        set balance_cents = greatest(0, balance_cents - ${cents}),
+            frozen_cents = greatest(0, frozen_cents - ${cents})
+        where user_id = ${row.user_id}
+      `;
+    }
+  }
+  await sql`
+    update house_profit set status = 'reversed', prior_status = ''
+    where ref_id = ${row.ref_id} and status = 'frozen'
+  `;
+  await sql`delete from wallet_freezes where id = ${row.id}`;
+}
+
+/** charge.dispute.closed: a win restores the freeze; a loss reverses the credit and the fee. */
+export async function closeDisputedCharge(
+  sql: Sql,
+  dispute: { id?: string; status?: string; charge?: unknown; payment_intent?: unknown },
+) {
+  const action = disputeCloseAction(dispute.status || "");
+  if (action === "ignore" || !dispute.id) return;
+  const claimed = await sql<{ dispute_id: string }>`
+    insert into dispute_closures (dispute_id, outcome)
+    values (${dispute.id}, ${action})
+    on conflict (dispute_id) do nothing
+    returning dispute_id
+  `;
+  if (!claimed[0]) return;
+  const charge = idOf(dispute.charge);
+  const paymentIntent = idOf(dispute.payment_intent);
+  const rows = await sql<FreezeRow>`
+    select id, user_id, amount_cents, kind, ref_id, blocks_release from wallet_freezes
+    where (${charge} <> '' and charge_id = ${charge})
+       or (${paymentIntent} <> '' and charge_id = ${paymentIntent})
+  `;
+  for (const row of rows) {
+    if (action === "unfreeze") await unfreezeRow(sql, row);
+    else await reverseRow(sql, row);
   }
 }

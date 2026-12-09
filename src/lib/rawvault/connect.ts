@@ -2,7 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { getSql, type Sql } from "@/lib/db";
 import { authMiddleware } from "@/lib/auth/middleware";
 import { creditWallet, queueEarning, spendWallet } from "@/lib/rawvault/balances";
-import { freezeDisputedCharge, rememberCharge } from "@/lib/rawvault/disputes";
+import { closeDisputedCharge, freezeDisputedCharge, rememberCharge } from "@/lib/rawvault/disputes";
 import { applyCardCheckout } from "@/lib/rawvault/listings";
 import { queuePlatformFee, recordSubscription } from "@/lib/rawvault/platform-revenue";
 import { applyInvoiceFailed, applyProCheckout, applySubscription } from "@/lib/rawvault/billing";
@@ -419,6 +419,9 @@ export async function handleStripeWebhook(raw: string, signature: string | null)
   }
   if (event.type === "charge.dispute.created" && object) {
     await freezeDisputedCharge(sql, object as { id?: string; charge?: unknown; payment_intent?: unknown; amount?: number });
+  }
+  if (event.type === "charge.dispute.closed" && object) {
+    await closeDisputedCharge(sql, object as { id?: string; status?: string; charge?: unknown; payment_intent?: unknown });
   }
   if (event.type === "account.updated" && object && "id" in object && object.id) {
     const account = object as Account;

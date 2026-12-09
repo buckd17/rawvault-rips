@@ -181,6 +181,9 @@ export function Shell({
         </nav>
         <div className="border-t border-line px-4 py-3">
           <AuthSlot />
+          <Link to="/privacy" className="mt-3 block text-xs text-faint">
+            Privacy
+          </Link>
         </div>
       </aside>
       <div className="min-w-0">
@@ -203,6 +206,11 @@ export function Shell({
         <main id="main" className={cn("mx-auto max-w-5xl px-4 py-6 lg:px-8", dock && "pb-24 lg:pb-10")}>
           {children}
         </main>
+        <footer className={cn("mx-auto max-w-5xl px-4 pb-8 lg:px-8", dock && "pb-24 lg:pb-8")}>
+          <Link to="/privacy" className="text-xs text-faint">
+            Privacy
+          </Link>
+        </footer>
         {dock ? (
           <nav className="dock fixed inset-x-0 bottom-0 z-30 border-t border-steel/30 bg-[#070814]/85 backdrop-blur-md lg:hidden" aria-label="Primary">
             <ul className="grid grid-cols-4">
