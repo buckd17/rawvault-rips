@@ -1,0 +1,36 @@
+{
+  "url": "http://127.0.0.1:8080/",
+  "viewports": {
+    "desktop": {
+      "width": 1280,
+      "height": 800,
+      "status": 200,
+      "title": "RawVault",
+      "hasCanvas": false,
+      "bodyTextLen": 625,
+      "bodyTextHash": "e9eeb5fb688c484fd19d513e98d9d1a830b6e6a1dd0c35063aedf54cf07d1a76",
+      "bodyTextPrefix": "Skip to content RawVault 00 Case INTAKE 01 Scan 02 Vault 03 Aler",
+      "horizontalOverflow": false,
+      "consoleErrors": [],
+      "pageErrors": [],
+      "screenshot": "/workspace/screenshots/app-builder-preview.png"
+    },
+    "mobile": {
+      "width": 390,
+      "height": 844,
+      "status": 200,
+      "title": "RawVault",
+      "hasCanvas": false,
+      "bodyTextLen": 526,
+      "bodyTextHash": "cbcf8108d8d5332abf0f282ea9d1cca48f1d9b1e4560dfce62e3f5b8ed71f973",
+      "bodyTextPrefix": "Skip to content RawVault SPORTS · TCG · RAW Open a folder. Price",
+      "horizontalOverflow": false,
+      "consoleErrors": [],
+      "pageErrors": [],
+      "screenshot": "/workspace/screenshots/app-builder-preview-mobile.png"
+    }
+  },
+  "brandWarnings": [],
+  "authWarnings": [],
+  "verdictFile": "/workspace/screenshots/app-builder-preview.json"
+}

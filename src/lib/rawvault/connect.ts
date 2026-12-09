@@ -1,0 +1,331 @@
+import { createServerFn } from "@tanstack/react-start";
+import { getSql, type Sql } from "@/lib/db";
+import { authMiddleware } from "@/lib/auth/middleware";
+import { clip } from "@/lib/rawvault/format";
+import { MONTHLY_CENTS } from "@/lib/rawvault/limits";
+import { stripe, stripeOn, verifyStripe } from "@/lib/rawvault/stripe";
+import type { ApiFail } from "@/lib/rawvault/types";
+
+function fail(error: string): ApiFail {
+  return { ok: false, error };
+}
+
+function on(v: unknown) {
+  return v === true || v === "t" || v === "true";
+}
+
+function n(v: unknown) {
+  const x = typeof v === "number" ? v : Number(v);
+  return Number.isFinite(x) ? x : 0;
+}
+
+function originOf(raw: string) {
+  let origin: URL;
+  try {
+    origin = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (origin.protocol !== "http:" && origin.protocol !== "https:") return null;
+  return origin.origin;
+}
+
+type Account = {
+  id: string;
+  charges_enabled?: boolean;
+  payouts_enabled?: boolean;
+  details_submitted?: boolean;
+};
+
+async function saveAccount(sql: Sql, userId: string, account: Account) {
+  await sql`
+    insert into stripe_accounts (user_id, account_id, charges_enabled, payouts_enabled, details_submitted)
+    values (
+      ${userId}, ${account.id}, ${Boolean(account.charges_enabled)},
+      ${Boolean(account.payouts_enabled)}, ${Boolean(account.details_submitted)}
+    )
+    on conflict (user_id) do update set
+      account_id = excluded.account_id,
+      charges_enabled = excluded.charges_enabled,
+      payouts_enabled = excluded.payouts_enabled,
+      details_submitted = excluded.details_submitted,
+      updated_at = now()
+  `;
+}
+
+export type ConnectState = {
+  configured: boolean;
+  accountId: string | null;
+  chargesEnabled: boolean;
+  payoutsEnabled: boolean;
+  detailsSubmitted: boolean;
+};
+
+export const getConnect = createServerFn({ method: "GET" })
+  .middleware([authMiddleware])
+  .handler(async ({ context }): Promise<ConnectState> => {
+    const sql = await getSql();
+    const rows = await sql<{
+      account_id: string;
+      charges_enabled: boolean;
+      payouts_enabled: boolean;
+      details_submitted: boolean;
+    }>`
+      select account_id, charges_enabled, payouts_enabled, details_submitted
+      from stripe_accounts where user_id = ${context.userId}
+    `;
+    const row = rows[0];
+    return {
+      configured: stripeOn(),
+      accountId: row?.account_id ?? null,
+      chargesEnabled: on(row?.charges_enabled),
+      payoutsEnabled: on(row?.payouts_enabled),
+      detailsSubmitted: on(row?.details_submitted),
+    };
+  });
+
+export const startConnect = createServerFn({ method: "POST" })
+  .validator((input: unknown) => (typeof input === "string" ? input : ""))
+  .middleware([authMiddleware])
+  .handler(async ({ context, data: originRaw }): Promise<{ ok: true; url: string } | ApiFail> => {
+    if (!stripeOn()) return fail("Add STRIPE_SECRET_KEY before anyone can connect.");
+    const origin = originOf(originRaw);
+    if (!origin) return fail("Checkout could not read this site.");
+    const sql = await getSql();
+    const existing = await sql<{ account_id: string }>`
+      select account_id from stripe_accounts where user_id = ${context.userId}
+    `;
+    let accountId = existing[0]?.account_id;
+    if (!accountId) {
+      const created = await stripe<Account>("POST", "accounts", {
+        type: "express",
+        country: "US",
+        "capabilities[card_payments][requested]": "true",
+        "capabilities[transfers][requested]": "true",
+        "metadata[user_id]": context.userId,
+      });
+      accountId = created.id;
+      await saveAccount(sql, context.userId, created);
+    }
+    const link = await stripe<{ url: string }>("POST", "account_links", {
+      account: accountId,
+      refresh_url: `${origin}/pricing?connect=refresh`,
+      return_url: `${origin}/pricing?connect=return`,
+      type: "account_onboarding",
+    });
+    return { ok: true, url: link.url };
+  });
+
+export const refreshConnect = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .handler(async ({ context }): Promise<ConnectState | ApiFail> => {
+    if (!stripeOn()) return fail("Stripe is not configured.");
+    const sql = await getSql();
+    const rows = await sql<{ account_id: string }>`
+      select account_id from stripe_accounts where user_id = ${context.userId}
+    `;
+    if (!rows[0]) return fail("Connect Stripe first.");
+    const account = await stripe<Account>("GET", `accounts/${rows[0].account_id}`);
+    await saveAccount(sql, context.userId, account);
+    return {
+      configured: true,
+      accountId: account.id,
+      chargesEnabled: Boolean(account.charges_enabled),
+      payoutsEnabled: Boolean(account.payouts_enabled),
+      detailsSubmitted: Boolean(account.details_submitted),
+    };
+  });
+
+type Session = {
+  id: string;
+  url?: string;
+  mode?: string;
+  payment_status?: string;
+  status?: string;
+  client_reference_id?: string | null;
+  amount_total?: number | null;
+  payment_intent?: string | { id: string; latest_charge?: string | { id: string } } | null;
+  metadata?: { kind?: string; order_id?: string; user_id?: string };
+};
+
+function paymentIntentId(session: Session) {
+  const pi = session.payment_intent;
+  if (!pi) return "";
+  return typeof pi === "string" ? pi : pi.id;
+}
+
+function chargeId(session: Session) {
+  const pi = session.payment_intent;
+  if (!pi || typeof pi === "string") return "";
+  const charge = pi.latest_charge;
+  if (!charge) return "";
+  return typeof charge === "string" ? charge : charge.id;
+}
+
+export async function applyCheckoutSession(sql: Sql, session: Session) {
+  const paid = session.payment_status === "paid" || session.status === "complete";
+  if (!paid) return;
+  if (session.metadata?.kind === "pack" && session.metadata.order_id) {
+    const orderId = session.metadata.order_id;
+    const rows = await sql<{ id: string; pack_id: string; status: string }>`
+      select id, pack_id, status from pack_orders where id = ${orderId}
+    `;
+    const order = rows[0];
+    if (!order || order.status !== "committed") return;
+    let charge = chargeId(session);
+    const pi = paymentIntentId(session);
+    if (pi && !charge) {
+      const intent = await stripe<{ latest_charge?: string | { id: string } }>("GET", `payment_intents/${pi}`);
+      const latest = intent.latest_charge;
+      charge = !latest ? "" : typeof latest === "string" ? latest : latest.id;
+    }
+    await sql`
+      update pack_orders
+      set status = 'paid', stripe_session = ${session.id}, stripe_payment = ${pi}, stripe_charge = ${charge}
+      where id = ${orderId} and status = 'committed'
+    `;
+    await sql`update packs set status = 'paid' where id = ${order.pack_id}`;
+    return;
+  }
+  const userId = session.client_reference_id || session.metadata?.user_id;
+  if (!userId) return;
+  await sql`
+    insert into vault_profiles (user_id, plan, billing)
+    values (${userId}, 'pro', 'stripe')
+    on conflict (user_id) do update set plan = 'pro', billing = 'stripe'
+  `;
+  const amount = n(session.amount_total) || MONTHLY_CENTS;
+  await sql`
+    insert into house_profit (id, amount_cents, kind, ref_id, status)
+    select ${crypto.randomUUID()}, ${amount}, 'pro', ${session.id}, 'held'
+    where not exists (select 1 from house_profit where ref_id = ${session.id})
+  `;
+}
+
+export const startPackPay = createServerFn({ method: "POST" })
+  .validator((input: unknown) => {
+    const row = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
+    return { orderId: clip(row.orderId, 80), origin: clip(row.origin, 200) };
+  })
+  .middleware([authMiddleware])
+  .handler(async ({ context, data }): Promise<{ ok: true; url: string } | ApiFail> => {
+    if (!stripeOn()) return fail("Card pay needs STRIPE_SECRET_KEY.");
+    const origin = originOf(data.origin);
+    if (!origin) return fail("Checkout could not read this site.");
+    const sql = await getSql();
+    const orders = await sql<{
+      id: string;
+      seller_id: string;
+      price_cents: number;
+      status: string;
+      title: string;
+    }>`
+      select o.id, o.seller_id, o.price_cents, o.status, p.title
+      from pack_orders o join packs p on p.id = o.pack_id
+      where o.id = ${data.orderId} and o.buyer_id = ${context.userId}
+    `;
+    const order = orders[0];
+    if (!order || order.status !== "committed") return fail("This deal is not waiting on payment.");
+    const seller = await sql<{ account_id: string; charges_enabled: boolean }>`
+      select account_id, charges_enabled from stripe_accounts where user_id = ${order.seller_id}
+    `;
+    if (!on(seller[0]?.charges_enabled)) return fail("The seller has to finish Stripe Connect before you can pay.");
+    const success = `${origin}/orders/${order.id}?session_id={CHECKOUT_SESSION_ID}`;
+    const session = await stripe<Session>("POST", "checkout/sessions", {
+      mode: "payment",
+      cancel_url: `${origin}/orders/${order.id}`,
+      client_reference_id: context.userId,
+      "line_items[0][quantity]": "1",
+      "line_items[0][price_data][currency]": "usd",
+      "line_items[0][price_data][unit_amount]": String(n(order.price_cents)),
+      "line_items[0][price_data][product_data][name]": order.title.slice(0, 80) || "Pack",
+      "payment_intent_data[transfer_group]": order.id,
+      "metadata[kind]": "pack",
+      "metadata[order_id]": order.id,
+      "metadata[user_id]": context.userId,
+      success_url: success,
+    });
+    if (!session.url) return fail("Stripe did not return a checkout link.");
+    return { ok: true, url: session.url };
+  });
+
+export const confirmPackPay = createServerFn({ method: "POST" })
+  .validator((input: unknown) => {
+    const id = typeof input === "string" ? input : "";
+    if (!/^cs_[A-Za-z0-9_]+$/.test(id)) throw new Error("Missing checkout session.");
+    return id;
+  })
+  .middleware([authMiddleware])
+  .handler(async ({ context, data: sessionId }): Promise<{ ok: true } | ApiFail> => {
+    if (!stripeOn()) return fail("Stripe is not configured.");
+    const session = await stripe<Session>("GET", `checkout/sessions/${sessionId}`, { "expand[]": "payment_intent" });
+    if (session.metadata?.user_id !== context.userId && session.client_reference_id !== context.userId) {
+      return fail("That checkout is not yours.");
+    }
+    const sql = await getSql();
+    await applyCheckoutSession(sql, session);
+    return { ok: true };
+  });
+
+export async function refundPackCharge(paymentIntent: string, amountCents: number) {
+  await stripe("POST", "refunds", {
+    payment_intent: paymentIntent,
+    amount: String(amountCents),
+  });
+}
+
+export async function releasePackFunds(sql: Sql, orderId: string) {
+  const rows = await sql<{
+    seller_id: string;
+    price_cents: number;
+    stripe_charge: string | null;
+    stripe_transfer: string | null;
+    status: string;
+  }>`
+    select seller_id, price_cents, stripe_charge, stripe_transfer, status
+    from pack_orders where id = ${orderId}
+  `;
+  const order = rows[0];
+  if (!order?.stripe_charge || order.stripe_transfer) return;
+  if (order.status === "sellback" || order.status === "cancelled") return;
+  const seller = await sql<{ account_id: string; payouts_enabled: boolean }>`
+    select account_id, payouts_enabled from stripe_accounts where user_id = ${order.seller_id}
+  `;
+  if (!seller[0]?.account_id) return;
+  const transfer = await stripe<{ id: string }>("POST", "transfers", {
+    amount: String(n(order.price_cents)),
+    currency: "usd",
+    destination: seller[0].account_id,
+    source_transaction: order.stripe_charge,
+    transfer_group: orderId,
+  });
+  await sql`update pack_orders set stripe_transfer = ${transfer.id} where id = ${orderId}`;
+}
+
+export async function handleStripeWebhook(raw: string, signature: string | null) {
+  verifyStripe(raw, signature);
+  const event = JSON.parse(raw) as {
+    type?: string;
+    data?: { object?: Session & Account };
+  };
+  const sql = await getSql();
+  if (event.type === "checkout.session.completed" && event.data?.object) {
+    let session = event.data.object;
+    if (session.id && session.metadata?.kind === "pack") {
+      session = await stripe<Session>("GET", `checkout/sessions/${session.id}`, { "expand[]": "payment_intent" });
+    }
+    await applyCheckoutSession(sql, session);
+  }
+  if (event.type === "account.updated" && event.data?.object?.id) {
+    const account = event.data.object;
+    await sql`
+      update stripe_accounts
+      set charges_enabled = ${Boolean(account.charges_enabled)},
+          payouts_enabled = ${Boolean(account.payouts_enabled)},
+          details_submitted = ${Boolean(account.details_submitted)},
+          updated_at = now()
+      where account_id = ${account.id}
+    `;
+  }
+}
+

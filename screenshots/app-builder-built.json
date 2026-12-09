@@ -1,0 +1,40 @@
+{
+  "url": "http://127.0.0.1:8081/",
+  "viewports": {
+    "desktop": {
+      "width": 1280,
+      "height": 800,
+      "status": 200,
+      "title": "RawVault",
+      "hasCanvas": false,
+      "bodyTextLen": 615,
+      "bodyTextHash": "e3a30c0f245dc2f06fffbcd6d34290abdcdc00dc5bd61e10ff62a76e6a2f2046",
+      "bodyTextPrefix": "Skip to content RawVault 00 Case INTAKE 01 Scan 02 Vault 03 Aler",
+      "horizontalOverflow": false,
+      "consoleErrors": [],
+      "pageErrors": [],
+      "screenshot": "/workspace/screenshots/app-builder-built.png"
+    },
+    "mobile": {
+      "width": 390,
+      "height": 844,
+      "status": 200,
+      "title": "RawVault",
+      "hasCanvas": false,
+      "bodyTextLen": 538,
+      "bodyTextHash": "3e3bbf0340c93cae503dfc6bbf906f801afcdd55a050ead27fa32dc1599e7f50",
+      "bodyTextPrefix": "Skip to content RawVault Sign in SPORTS · TCG · RAW Open a folde",
+      "horizontalOverflow": false,
+      "consoleErrors": [],
+      "pageErrors": [],
+      "screenshot": "/workspace/screenshots/app-builder-built-mobile.png"
+    }
+  },
+  "brandWarnings": [],
+  "authWarnings": [],
+  "verdictFile": "/workspace/screenshots/app-builder-built.json",
+  "divergesFromBaseline": true,
+  "baselineReasons": [
+    "mobile: body text replaced (similar length, page start changed)"
+  ]
+}
