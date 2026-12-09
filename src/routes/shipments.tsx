@@ -53,10 +53,16 @@ function ShipmentsPage() {
         </div>
         <ul className="divide-y divide-line border-t border-line">
           {list.map((row) => (
-            <li key={row.id} className="py-3">
-              <Link to="/orders/$id" params={{ id: row.id }} className="text-sm text-steel">
-                {row.title}
-              </Link>
+            <li key={`${row.kind}-${row.id}`} className="py-3">
+              {row.kind === "card" ? (
+                <Link to="/sales/$id" params={{ id: row.id }} className="text-sm text-steel">
+                  {row.title}
+                </Link>
+              ) : (
+                <Link to="/orders/$id" params={{ id: row.id }} className="text-sm text-steel">
+                  {row.title}
+                </Link>
+              )}
               <p className="text-xs text-muted">
                 {row.status}
                 {row.tracking ? ` · ${row.carrier} ${row.tracking}` : ""} · {row.who}

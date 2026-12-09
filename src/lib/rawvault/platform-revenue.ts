@@ -69,6 +69,7 @@ export type CreatorBooks = {
   pendingFeeCents: number;
   withdrawableFeeCents: number;
   recordedFeeCents: number;
+  frozenFeeCents: number;
   lines: { id: string; kind: string; amountCents: number; status: string; refId: string }[];
 };
 
@@ -87,6 +88,7 @@ export async function readCreatorBooks(sql: Sql): Promise<CreatorBooks> {
   let pendingFeeCents = 0;
   let withdrawableFeeCents = 0;
   let recordedFeeCents = 0;
+  let frozenFeeCents = 0;
   for (const row of totals) {
     const amount = n(row.amount_cents);
     if (row.status === "void") continue;
@@ -95,6 +97,7 @@ export async function readCreatorBooks(sql: Sql): Promise<CreatorBooks> {
     if (row.status === "pending") pendingFeeCents += amount;
     else if (row.status === "held") withdrawableFeeCents += amount;
     else if (row.status === "paid_out") recordedFeeCents += amount;
+    else if (row.status === "frozen") frozenFeeCents += amount;
   }
   return {
     ok: true,
@@ -102,6 +105,7 @@ export async function readCreatorBooks(sql: Sql): Promise<CreatorBooks> {
     pendingFeeCents,
     withdrawableFeeCents,
     recordedFeeCents,
+    frozenFeeCents,
     lines: rows.map((row) => ({
       id: row.id,
       kind: row.kind,

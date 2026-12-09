@@ -8,6 +8,7 @@ import {
   Lock,
   Package,
   ScanLine,
+  Store,
   Tag,
   type LucideIcon,
 } from "lucide-react";
@@ -18,7 +19,7 @@ import { useClientReady } from "@/lib/rawvault/use-ready";
 import { cn } from "@/lib/utils";
 
 type Folder = {
-  to: "/" | "/scan" | "/vault" | "/alerts" | "/packs" | "/packs/new" | "/sample" | "/pricing";
+  to: "/" | "/scan" | "/vault" | "/alerts" | "/packs" | "/packs/new" | "/listings" | "/sample" | "/pricing";
   label: string;
   hint: string;
   group: "Collect" | "Packs" | "More";
@@ -32,6 +33,7 @@ const FOLDERS: Folder[] = [
   { to: "/alerts", label: "Alerts", hint: "Price trips", group: "Collect", icon: Bell },
   { to: "/packs", label: "Packs", hint: "Buy or sell a stack", group: "Packs", icon: Package },
   { to: "/packs/new", label: "Build", hint: "From your vault", group: "Packs", icon: Lock },
+  { to: "/listings", label: "Singles", hint: "One card at a time", group: "Packs", icon: Store },
   { to: "/sample", label: "Example", hint: "One worked card", group: "More", icon: Layers },
   { to: "/pricing", label: "Pro", hint: "Upgrade", group: "More", icon: Tag },
 ];
@@ -47,6 +49,7 @@ export type FolderMeta = Partial<Record<Folder["to"], string>>;
 function navOn(path: string, to: string) {
   if (to === "/") return path === "/";
   if (to === "/packs/new") return path === "/packs/new";
+  if (to === "/listings") return path.startsWith("/listings") || path.startsWith("/sales");
   if (to === "/packs") {
     return (
       path === "/packs" ||

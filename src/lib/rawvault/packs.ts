@@ -64,6 +64,7 @@ export type PackFace = {
 
 export type RipCard = PackFace & {
   id: string;
+  vaultCardId: string;
   tier: Tier;
   valueCents: number;
 };
@@ -259,6 +260,7 @@ type CardRow = {
 function toRip(row: CardRow): RipCard {
   return {
     id: row.id,
+    vaultCardId: row.vault_card_id ?? "",
     title: row.title,
     player: text(row.player),
     year: text(row.year),
@@ -762,7 +764,7 @@ export const getDeal = createServerFn({ method: "POST" })
       select id, sender_id, body from pack_messages where order_id = ${id} order by created_at
     `;
     const rippedRows = await sql<CardRow>`
-      select r.id, r.title, r.player, r.year, r.set_name, r.card_number, r.parallel, r.tier, r.value_cents, v.image
+      select r.id, r.vault_card_id, r.title, r.player, r.year, r.set_name, r.card_number, r.parallel, r.tier, r.value_cents, v.image
       from pack_rips r
       left join vault_cards v on v.id = r.vault_card_id
       where r.order_id = ${id}

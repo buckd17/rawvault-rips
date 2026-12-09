@@ -2,9 +2,11 @@ import { createServerFn } from "@tanstack/react-start";
 import { getSql, type Sql } from "@/lib/db";
 import { authMiddleware } from "@/lib/auth/middleware";
 import { creditWallet, queueEarning, spendWallet } from "@/lib/rawvault/balances";
+import { freezeDisputedCharge, rememberCharge } from "@/lib/rawvault/disputes";
+import { applyCardCheckout } from "@/lib/rawvault/listings";
 import { queuePlatformFee, recordSubscription } from "@/lib/rawvault/platform-revenue";
 import { applyInvoiceFailed, applyProCheckout, applySubscription } from "@/lib/rawvault/billing";
-import { cardSalePayout, shipPayout } from "@/lib/rawvault/deal-math";
+import { shipPayout } from "@/lib/rawvault/deal-math";
 import { clip } from "@/lib/rawvault/format";
 import { stripe, stripeOn, verifyStripe } from "@/lib/rawvault/stripe";
 import type { ApiFail } from "@/lib/rawvault/types";
@@ -196,6 +198,17 @@ export async function applyCheckoutSession(sql: Sql, session: Session) {
       const share = shipPayout(n(priced[0].price_cents));
       await queueEarning(sql, priced[0].seller_id, share.sellerCents, orderId, "Pack sale, pending shipment");
       await queuePlatformFee(sql, orderId, share.platformCents, "ship_fee");
+      const buyer = await sql<{ buyer_id: string }>`select buyer_id from pack_orders where id = ${orderId}`;
+      if (buyer[0] && (charge || pi)) {
+        await rememberCharge(sql, {
+          chargeId: charge,
+          paymentIntent: pi,
+          userId: buyer[0].buyer_id,
+          kind: "pack",
+          refId: orderId,
+          amountCents: n(priced[0].price_cents),
+        });
+      }
     }
   }
 }
@@ -207,7 +220,6 @@ export const startPackPay = createServerFn({ method: "POST" })
   })
   .middleware([authMiddleware])
   .handler(async ({ context, data }): Promise<{ ok: true; url: string } | ApiFail> => {
-    if (!stripeOn()) return fail("Card pay needs STRIPE_SECRET_KEY.");
     const origin = originOf(data.origin);
     if (!origin) return fail("Checkout could not read this site.");
     const sql = await getSql();
@@ -229,6 +241,11 @@ export const startPackPay = createServerFn({ method: "POST" })
     `;
     if (!on(seller[0]?.charges_enabled)) return fail("The seller has to finish Stripe Connect before you can pay.");
     const price = n(order.price_cents);
+    const purse = await sql<{ balance_cents: number; frozen_cents: number }>`
+      select balance_cents, frozen_cents from wallets where user_id = ${context.userId}
+    `;
+    const spendable = Math.max(0, n(purse[0]?.balance_cents) - n(purse[0]?.frozen_cents));
+    if (spendable < price && !stripeOn()) return fail("Card pay needs STRIPE_SECRET_KEY. Wallet balance did not cover this pack.");
     const wallet = await spendWallet(sql, context.userId, price, order.id);
     const due = price - wallet;
     await sql`update pack_orders set wallet_cents = ${wallet} where id = ${order.id}`;
@@ -364,16 +381,21 @@ export async function handleStripeWebhook(raw: string, signature: string | null)
     if (session.metadata?.kind === "deposit" && session.id) {
       const userId = session.metadata.user_id || session.client_reference_id || "";
       const amount = typeof session.amount_total === "number" ? session.amount_total : 0;
-      if (userId && amount > 0) await creditWallet(sql, userId, amount, "deposit", session.id, "Card deposit");
-    } else if (session.metadata?.kind === "card" && session.metadata.order_id) {
-      const orderId = session.metadata.order_id;
-      const sellerId = session.metadata.seller_id || "";
-      const amount = typeof session.amount_total === "number" ? session.amount_total : 0;
-      if (sellerId && amount > 0) {
-        const share = cardSalePayout(amount);
-        await queueEarning(sql, sellerId, share.sellerCents, orderId, "Card sale, pending shipment");
-        await queuePlatformFee(sql, orderId, share.platformCents, "sale_fee");
+      if (userId && amount > 0) {
+        await creditWallet(sql, userId, amount, "deposit", session.id, "Card deposit");
+        const pi = typeof session.payment_intent === "string" ? session.payment_intent : session.payment_intent?.id || "";
+        await rememberCharge(sql, {
+          chargeId: "",
+          paymentIntent: pi,
+          userId,
+          kind: "deposit",
+          refId: session.id,
+          amountCents: amount,
+        });
       }
+    } else if (session.metadata?.kind === "card" && session.id) {
+      const full = await stripe<Session>("GET", `checkout/sessions/${session.id}`, { "expand[]": "payment_intent" });
+      await applyCardCheckout(sql, full);
     } else if (session.metadata?.kind === "pack" && session.id) {
       const full = await stripe<Session>("GET", `checkout/sessions/${session.id}`, { "expand[]": "payment_intent" });
       await applyCheckoutSession(sql, full);
@@ -394,6 +416,9 @@ export async function handleStripeWebhook(raw: string, signature: string | null)
   }
   if (event.type === "invoice.payment_failed" && object) {
     await applyInvoiceFailed(sql, object as { customer?: string; subscription?: string });
+  }
+  if (event.type === "charge.dispute.created" && object) {
+    await freezeDisputedCharge(sql, object as { id?: string; charge?: unknown; payment_intent?: unknown; amount?: number });
   }
   if (event.type === "account.updated" && object && "id" in object && object.id) {
     const account = object as Account;

@@ -60,7 +60,7 @@ function EarningsPage() {
         <p className="font-display text-5xl tabular-nums">{money(data?.withdrawableCents)}</p>
         <p className="text-xs tracking-widest text-faint uppercase">Withdrawable</p>
         <p className="text-sm text-muted">
-          Pending {money(data?.pendingCents)} · deposit hold {money(data?.heldCents)} · wallet {money(data?.balanceCents)}
+          Pending {money(data?.pendingCents)} · deposit hold {money(data?.heldCents)} · dispute freeze {money(data?.frozenCents)} · wallet {money(data?.balanceCents)}
         </p>
         <div className="flex flex-wrap gap-2">
           {[1000, 2500, 5000].map((cents) => (

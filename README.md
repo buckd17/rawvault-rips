@@ -66,7 +66,8 @@ Use the deployed origin, for example `https://<host>/api/stripe`.
 ## Still open
 
 - PWA manifest, service worker, and `assetlinks.json` are not in this tree yet. `assetlinks` SHA-256 must replace `REPLACE_WITH_SHA256` when that file is added.
-- Single-card marketplace checkout is not a page yet. A Stripe session with `metadata.kind=card`, `order_id`, and `seller_id` queues the seller’s 90% and the platform’s 10% as pending; marking shipped with tracking releases both.
+- Single-card listings are at `/listings`. A verified unlocked vault card can be listed at a fixed price up to the top sold raw comp. Checkout uses `metadata.kind=card`. Wallet balance pays first. Tracking on the sale releases the 90/10 split.
+- `charge.dispute.created` freezes the related deposit, released earnings, and pending sale so they cannot be spent or withdrawn. `charge.dispute.closed` is not handled, so a won dispute stays frozen until that is added.
 - eBay Marketplace Insights (sold comps) is not called. Browse listings are asking prices and are excluded from the value band.
 - `payoutProfit` does not move cash. Git history may still contain an older owner email and a Cash App tag; they are not in the current tree.
 - Randomized paid packs, Connect KYC, and sales tax need a legal pass.

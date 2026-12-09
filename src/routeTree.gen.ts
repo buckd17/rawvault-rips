@@ -23,11 +23,15 @@ import { Route as VaultRouteImport } from './routes/vault'
 import { Route as ApiStripeRouteImport } from './routes/api/stripe'
 import { Route as ApiWhopRouteImport } from './routes/api/whop'
 import { Route as HoldingIdRouteImport } from './routes/holding.$id'
+import { Route as ListingsIndexRouteImport } from './routes/listings.index'
+import { Route as ListingsIdRouteImport } from './routes/listings.$id'
+import { Route as ListingsNewRouteImport } from './routes/listings.new'
 import { Route as OrdersIdRouteImport } from './routes/orders.$id'
 import { Route as PacksIndexRouteImport } from './routes/packs.index'
 import { Route as PacksIdRouteImport } from './routes/packs.$id'
 import { Route as PacksNewRouteImport } from './routes/packs.new'
 import { Route as ReadIdRouteImport } from './routes/read.$id'
+import { Route as SalesIdRouteImport } from './routes/sales.$id'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
 
 const IndexRoute = IndexRouteImport.update({
@@ -100,6 +104,21 @@ const HoldingIdRoute = HoldingIdRouteImport.update({
   path: '/holding/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ListingsIndexRoute = ListingsIndexRouteImport.update({
+  id: '/listings/',
+  path: '/listings/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ListingsIdRoute = ListingsIdRouteImport.update({
+  id: '/listings/$id',
+  path: '/listings/$id',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ListingsNewRoute = ListingsNewRouteImport.update({
+  id: '/listings/new',
+  path: '/listings/new',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const OrdersIdRoute = OrdersIdRouteImport.update({
   id: '/orders/$id',
   path: '/orders/$id',
@@ -125,6 +144,11 @@ const ReadIdRoute = ReadIdRouteImport.update({
   path: '/read/$id',
   getParentRoute: () => rootRouteImport,
 } as any)
+const SalesIdRoute = SalesIdRouteImport.update({
+  id: '/sales/$id',
+  path: '/sales/$id',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
   id: '/api/auth/$',
   path: '/api/auth/$',
@@ -146,10 +170,14 @@ export interface FileRoutesByFullPath {
   '/api/stripe': typeof ApiStripeRoute
   '/api/whop': typeof ApiWhopRoute
   '/holding/$id': typeof HoldingIdRoute
+  '/listings/$id': typeof ListingsIdRoute
+  '/listings/new': typeof ListingsNewRoute
   '/orders/$id': typeof OrdersIdRoute
   '/packs/$id': typeof PacksIdRoute
   '/packs/new': typeof PacksNewRoute
   '/read/$id': typeof ReadIdRoute
+  '/sales/$id': typeof SalesIdRoute
+  '/listings/': typeof ListingsIndexRoute
   '/packs/': typeof PacksIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
 }
@@ -167,10 +195,14 @@ export interface FileRoutesByTo {
   '/api/stripe': typeof ApiStripeRoute
   '/api/whop': typeof ApiWhopRoute
   '/holding/$id': typeof HoldingIdRoute
+  '/listings/$id': typeof ListingsIdRoute
+  '/listings/new': typeof ListingsNewRoute
   '/orders/$id': typeof OrdersIdRoute
   '/packs/$id': typeof PacksIdRoute
   '/packs/new': typeof PacksNewRoute
   '/read/$id': typeof ReadIdRoute
+  '/sales/$id': typeof SalesIdRoute
+  '/listings': typeof ListingsIndexRoute
   '/packs': typeof PacksIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
 }
@@ -190,10 +222,14 @@ export interface FileRoutesById {
   '/api/stripe': typeof ApiStripeRoute
   '/api/whop': typeof ApiWhopRoute
   '/holding/$id': typeof HoldingIdRoute
+  '/listings/$id': typeof ListingsIdRoute
+  '/listings/new': typeof ListingsNewRoute
   '/orders/$id': typeof OrdersIdRoute
   '/packs/$id': typeof PacksIdRoute
   '/packs/new': typeof PacksNewRoute
   '/read/$id': typeof ReadIdRoute
+  '/sales/$id': typeof SalesIdRoute
+  '/listings/': typeof ListingsIndexRoute
   '/packs/': typeof PacksIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
 }
@@ -214,10 +250,14 @@ export interface FileRouteTypes {
     | '/api/stripe'
     | '/api/whop'
     | '/holding/$id'
+    | '/listings/$id'
+    | '/listings/new'
     | '/orders/$id'
     | '/packs/$id'
     | '/packs/new'
     | '/read/$id'
+    | '/sales/$id'
+    | '/listings/'
     | '/packs/'
     | '/api/auth/$'
   fileRoutesByTo: FileRoutesByTo
@@ -235,10 +275,14 @@ export interface FileRouteTypes {
     | '/api/stripe'
     | '/api/whop'
     | '/holding/$id'
+    | '/listings/$id'
+    | '/listings/new'
     | '/orders/$id'
     | '/packs/$id'
     | '/packs/new'
     | '/read/$id'
+    | '/sales/$id'
+    | '/listings'
     | '/packs'
     | '/api/auth/$'
   id:
@@ -257,10 +301,14 @@ export interface FileRouteTypes {
     | '/api/stripe'
     | '/api/whop'
     | '/holding/$id'
+    | '/listings/$id'
+    | '/listings/new'
     | '/orders/$id'
     | '/packs/$id'
     | '/packs/new'
     | '/read/$id'
+    | '/sales/$id'
+    | '/listings/'
     | '/packs/'
     | '/api/auth/$'
   fileRoutesById: FileRoutesById
@@ -280,8 +328,12 @@ export interface RootRouteChildren {
   ApiStripeRoute: typeof ApiStripeRoute
   ApiWhopRoute: typeof ApiWhopRoute
   HoldingIdRoute: typeof HoldingIdRoute
+  ListingsIdRoute: typeof ListingsIdRoute
+  ListingsNewRoute: typeof ListingsNewRoute
   OrdersIdRoute: typeof OrdersIdRoute
   ReadIdRoute: typeof ReadIdRoute
+  SalesIdRoute: typeof SalesIdRoute
+  ListingsIndexRoute: typeof ListingsIndexRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
 }
 
@@ -385,6 +437,27 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof HoldingIdRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/listings/': {
+      id: '/listings/'
+      path: '/listings'
+      fullPath: '/listings/'
+      preLoaderRoute: typeof ListingsIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/listings/$id': {
+      id: '/listings/$id'
+      path: '/listings/$id'
+      fullPath: '/listings/$id'
+      preLoaderRoute: typeof ListingsIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/listings/new': {
+      id: '/listings/new'
+      path: '/listings/new'
+      fullPath: '/listings/new'
+      preLoaderRoute: typeof ListingsNewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/orders/$id': {
       id: '/orders/$id'
       path: '/orders/$id'
@@ -418,6 +491,13 @@ declare module '@tanstack/react-router' {
       path: '/read/$id'
       fullPath: '/read/$id'
       preLoaderRoute: typeof ReadIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/sales/$id': {
+      id: '/sales/$id'
+      path: '/sales/$id'
+      fullPath: '/sales/$id'
+      preLoaderRoute: typeof SalesIdRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/auth/$': {
@@ -459,8 +539,12 @@ const rootRouteChildren: RootRouteChildren = {
   ApiStripeRoute: ApiStripeRoute,
   ApiWhopRoute: ApiWhopRoute,
   HoldingIdRoute: HoldingIdRoute,
+  ListingsIdRoute: ListingsIdRoute,
+  ListingsNewRoute: ListingsNewRoute,
   OrdersIdRoute: OrdersIdRoute,
   ReadIdRoute: ReadIdRoute,
+  SalesIdRoute: SalesIdRoute,
+  ListingsIndexRoute: ListingsIndexRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
 }
 export const routeTree = rootRouteImport

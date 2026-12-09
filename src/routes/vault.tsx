@@ -219,9 +219,9 @@ function VaultPage() {
             if (locked) {
               return (
                 <li key={card.id}>
-                  <a href={`/listings/${locked.refId}`} className={className}>
+                  <Link to="/listings/$id" params={{ id: locked.refId }} className={className}>
                     {body}
-                  </a>
+                  </Link>
                 </li>
               );
             }

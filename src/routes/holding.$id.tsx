@@ -96,6 +96,9 @@ function HoldingPage() {
               )}
               {card.summary ? <p className="mt-2 text-sm text-muted">{card.summary}</p> : null}
             </header>
+            <Link to="/listings/new" search={{ card: card.id }} className="text-sm text-steel">
+              List for sale
+            </Link>
             {card.catalog ? (
               <p className="text-sm">
                 Identified from{" "}

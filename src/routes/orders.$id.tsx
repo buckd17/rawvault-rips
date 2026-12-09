@@ -172,19 +172,24 @@ function DealPage() {
                 </Button>
               </div>
             ) : null}
-            {!seller && deal.status === "committed" && stripeReady ? (
-              <Button
-                disabled={busy != null}
-                onClick={() =>
-                  void run("pay", async () => {
-                    const res = await startPackPay({ data: { orderId: id, origin: window.location.origin } });
-                    if (!res.ok) throw new Error(res.error);
-                    window.location.assign(res.url);
-                  })
-                }
-              >
-                {busy === "pay" ? "Opening checkout…" : `Pay ${money(deal.priceCents)} with card`}
-              </Button>
+            {!seller && deal.status === "committed" ? (
+              <>
+                <p className="text-sm text-muted">
+                  Wallet balance pays first, including deposits still on hold. A card covers the rest.
+                </p>
+                <Button
+                  disabled={busy != null}
+                  onClick={() =>
+                    void run("pay", async () => {
+                      const res = await startPackPay({ data: { orderId: id, origin: window.location.origin } });
+                      if (!res.ok) throw new Error(res.error);
+                      window.location.assign(res.url);
+                    })
+                  }
+                >
+                  {busy === "pay" ? "Opening checkout…" : `Pay ${money(deal.priceCents)}`}
+                </Button>
+              </>
             ) : null}
             {!seller && deal.status === "committed" ? (
               <Button
@@ -202,7 +207,7 @@ function DealPage() {
             ) : null}
             {!seller && deal.status === "committed" ? (
               <p className="text-sm text-muted">
-                {stripeReady ? "Pay with card, then rip it here. They ship what came out." : "Once they mark the money in, you rip it here. Then they ship what came out."}
+                Wallet balance pays first. A card covers the rest. After it clears, rip it here. They ship what came out.
               </p>
             ) : null}
             {seller && deal.status === "paid" ? (
@@ -285,7 +290,14 @@ function DealPage() {
                   {stack.map((card) => (
                     <li key={card.id} className="flex items-center justify-between gap-3 py-3">
                       <span className="min-w-0 truncate text-sm">{card.title}</span>
-                      <span className="shrink-0 text-xs text-faint">{card.tier}</span>
+                      <span className="flex shrink-0 items-center gap-3">
+                        {deal.status === "ripped" && card.vaultCardId ? (
+                          <Link to="/listings/new" search={{ card: card.vaultCardId }} className="text-xs text-steel">
+                            List
+                          </Link>
+                        ) : null}
+                        <span className="text-xs text-faint">{card.tier}</span>
+                      </span>
                     </li>
                   ))}
                 </ul>
