@@ -6,7 +6,7 @@ export type Subgrade = {
 };
 
 export type MarketView = {
-  source: "book" | "model";
+  source: "book" | "model" | "sourced";
   note: string;
   ladder: {
     raw: number;
@@ -18,6 +18,46 @@ export type MarketView = {
   high: number | null;
   avg: number | null;
   history: { label: string; value: number }[];
+  compCount?: number;
+  fetchedAt?: string | null;
+  links?: ValueLink[];
+};
+
+export type ValueLink = {
+  source: string;
+  label: string;
+  url: string;
+  cents: number | null;
+  kind: "listing" | "loose" | "market" | "search" | "sold" | "asking";
+};
+
+export type CatalogMatch = {
+  source: "pokemontcg" | "scryfall" | "sportscardspro";
+  sourceLabel: string;
+  id: string;
+  name: string;
+  setName: string;
+  year: string;
+  number: string;
+  image: string | null;
+  url: string;
+  confidence: "high" | "medium" | "low";
+};
+
+export type AiEstimate = {
+  cents: number;
+  note: string;
+};
+
+export type IdentityStatus = "matched" | "unverified" | "slab" | "unread";
+
+export type IdentityBlob = {
+  status: IdentityStatus;
+  catalog: CatalogMatch | null;
+  candidates: CatalogMatch[];
+  providerNotes: string[];
+  aiEstimate: AiEstimate | null;
+  confirmed?: boolean;
 };
 
 export type ScanView = {
@@ -44,6 +84,12 @@ export type ScanView = {
   defectNotes: string[];
   summary: string;
   market: MarketView | null;
+  identityStatus: IdentityStatus;
+  catalog: CatalogMatch | null;
+  candidates: CatalogMatch[];
+  providerNotes: string[];
+  aiEstimate: AiEstimate | null;
+  slab: boolean;
   frontImage: string | null;
   backImage: string | null;
   locked: boolean;
@@ -54,6 +100,7 @@ export type ScanView = {
 export type PlanInfo = {
   plan: "free" | "pro";
   billing: string;
+  sources: { stripe: boolean; whop: boolean; creator: boolean };
   scansUsed: number;
   scanCap: number;
   vaultCount: number;
@@ -101,6 +148,7 @@ export type VaultTile = {
   qty: number;
   condition: string;
   plCents: number | null;
+  lock: { reason: "pack" | "listing" | "shipment"; label: string; refId: string } | null;
 };
 
 export type VaultList = {
@@ -131,6 +179,12 @@ export type Holding = {
   alertBelow: number | null;
   market: MarketView | null;
   marketSource: string | null;
+  identityStatus: IdentityStatus;
+  catalog: CatalogMatch | null;
+  candidates: CatalogMatch[];
+  providerNotes: string[];
+  aiEstimate: AiEstimate | null;
+  slab: boolean;
   psaEstimate: number | null;
   psa10: number | null;
   psa9: number | null;

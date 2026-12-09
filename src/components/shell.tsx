@@ -8,6 +8,7 @@ import {
   Lock,
   Package,
   ScanLine,
+  Store,
   Tag,
   type LucideIcon,
 } from "lucide-react";
@@ -18,7 +19,7 @@ import { useClientReady } from "@/lib/rawvault/use-ready";
 import { cn } from "@/lib/utils";
 
 type Folder = {
-  to: "/" | "/scan" | "/vault" | "/alerts" | "/packs" | "/packs/new" | "/sample" | "/pricing";
+  to: "/" | "/scan" | "/vault" | "/alerts" | "/packs" | "/packs/new" | "/listings" | "/sample" | "/pricing";
   label: string;
   hint: string;
   group: "Collect" | "Packs" | "More";
@@ -32,6 +33,7 @@ const FOLDERS: Folder[] = [
   { to: "/alerts", label: "Alerts", hint: "Price trips", group: "Collect", icon: Bell },
   { to: "/packs", label: "Packs", hint: "Buy or sell a stack", group: "Packs", icon: Package },
   { to: "/packs/new", label: "Build", hint: "From your vault", group: "Packs", icon: Lock },
+  { to: "/listings", label: "Singles", hint: "One card at a time", group: "Packs", icon: Store },
   { to: "/sample", label: "Example", hint: "One worked card", group: "More", icon: Layers },
   { to: "/pricing", label: "Pro", hint: "Upgrade", group: "More", icon: Tag },
 ];
@@ -47,6 +49,7 @@ export type FolderMeta = Partial<Record<Folder["to"], string>>;
 function navOn(path: string, to: string) {
   if (to === "/") return path === "/";
   if (to === "/packs/new") return path === "/packs/new";
+  if (to === "/listings") return path.startsWith("/listings") || path.startsWith("/sales");
   if (to === "/packs") {
     return (
       path === "/packs" ||
@@ -178,6 +181,9 @@ export function Shell({
         </nav>
         <div className="border-t border-line px-4 py-3">
           <AuthSlot />
+          <Link to="/privacy" className="mt-3 block text-xs text-faint">
+            Privacy
+          </Link>
         </div>
       </aside>
       <div className="min-w-0">
@@ -200,6 +206,11 @@ export function Shell({
         <main id="main" className={cn("mx-auto max-w-5xl px-4 py-6 lg:px-8", dock && "pb-24 lg:pb-10")}>
           {children}
         </main>
+        <footer className={cn("mx-auto max-w-5xl px-4 pb-8 lg:px-8", dock && "pb-24 lg:pb-8")}>
+          <Link to="/privacy" className="text-xs text-faint">
+            Privacy
+          </Link>
+        </footer>
         {dock ? (
           <nav className="dock fixed inset-x-0 bottom-0 z-30 border-t border-steel/30 bg-[#070814]/85 backdrop-blur-md lg:hidden" aria-label="Primary">
             <ul className="grid grid-cols-4">

@@ -2,11 +2,11 @@ import { Link, createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { Shell } from "@/components/shell";
 import { Wax } from "@/components/wax";
-import { Button } from "@/components/ui/button";
+import { Button, controlClass } from "@/components/ui/button";
 import { RedirectToSignIn } from "@/lib/auth/gates";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
 import { errText, money } from "@/lib/rawvault/format";
-import { commitPack, dealLabel, getPack, mixLine, pullPack, type PackDetail } from "@/lib/rawvault/packs";
+import { commitPack, dealLabel, getPack, mixLine, pullPack, updatePackPrice, type PackDetail } from "@/lib/rawvault/packs";
 import { useClientReady } from "@/lib/rawvault/use-ready";
 
 export const Route = createFileRoute("/packs/$id")({
@@ -93,7 +93,7 @@ function PackPage() {
         {!pack ? <p className="text-sm text-muted">Opening the pack…</p> : null}
         {pack ? (
           <div className="grid gap-4 md:grid-cols-[16rem_minmax(0,1fr)] md:items-start">
-            <Wax window={pack.window} label={pack.makerName} />
+            <Wax window={pack.role === "maker" ? pack.window : null} label={pack.makerName} />
             <div className="flex flex-col gap-4">
               <div>
                 <p className="text-xs tracking-widest text-faint uppercase">
@@ -101,17 +101,20 @@ function PackPage() {
                 </p>
                 <h1 className="mt-1 font-display text-5xl leading-tight">{pack.title}</h1>
                 <p className="mt-2 text-sm text-muted">
-                  {pack.cardCount} {pack.cardCount === 1 ? "card" : "cards"} · {mixLine(pack.chase, pack.insert, pack.base)} · {dealLabel(pack.status)}
+                  {pack.cardCount} cards · {dealLabel(pack.status)}
+                  {pack.role === "maker" ? ` · ${mixLine(pack.chase, pack.insert, pack.base)}` : ""}
                 </p>
                 {pack.blurb ? <p className="mt-3 text-sm">{pack.blurb}</p> : null}
               </div>
               <p className="font-display text-4xl tabular-nums">{money(pack.priceCents)}</p>
               <section className="panel flex flex-col gap-2 p-4">
-                <p className="text-xs tracking-widest text-faint uppercase">Seller handles this</p>
-                <p className="text-sm">{pack.payNote}</p>
+                <p className="text-xs tracking-widest text-faint uppercase">Paid in the app</p>
                 <p className="text-sm text-muted">{pack.shipNote}</p>
+                <p className="text-sm">
+                  Guaranteed minimum value {money(pack.floorCents)}. The cards inside stay hidden until the rip.
+                </p>
                 <p className="text-xs text-faint">
-                  RawVault does not charge a card or print a label. You pay the seller. After they confirm it, you rip the pack on the deal. If you don’t want the cards, sell the stack back for 80% before they ship. The other 20% goes to the house.
+                  Stripe charges the card. After the rip, ship the cards or cash out for 80% back. The seller keeps 10% on a cash-out and the platform keeps 10%. A shipped pack pays the seller 90%.
                 </p>
               </section>
               {pack.role === "visitor" && pack.status === "open" ? (
@@ -130,7 +133,20 @@ function PackPage() {
               {pack.role === "maker" ? (
                 <div className="flex flex-col gap-3">
                   {pack.bookCents != null ? (
-                    <p className="text-sm text-muted tabular-nums">Your book inside: {money(pack.bookCents)}. Buyers do not see it.</p>
+                    <p className="text-sm text-muted tabular-nums">
+                      Buyers are guaranteed {money(pack.floorCents)}, the sum of the listed values. They do not see the cards.
+                    </p>
+                  ) : null}
+                  {pack.status === "open" ? (
+                    <PriceEdit
+                      id={pack.id}
+                      onSaved={() => {
+                        void getPack({ data: id }).then((res) => {
+                          if (res.ok) setPack(res.pack);
+                          else setError(res.error);
+                        });
+                      }}
+                    />
                   ) : null}
                   {pack.orderId ? (
                     <Link to="/orders/$id" params={{ id: pack.orderId }} className="text-sm text-steel">
@@ -165,5 +181,34 @@ function PackPage() {
         ) : null}
       </div>
     </Shell>
+  );
+}
+
+function PriceEdit({ id, onSaved }: { id: string; onSaved: () => void }) {
+  const [price, setPrice] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  return (
+    <form
+      className="flex flex-col gap-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        setBusy(true);
+        setError(null);
+        void updatePackPrice({ data: { id, price } })
+          .then((res) => {
+            if (!res.ok) setError(res.error);
+            else onSaved();
+          })
+          .catch((err) => setError(errText(err)))
+          .finally(() => setBusy(false));
+      }}
+    >
+      <input className={controlClass} inputMode="decimal" value={price} onChange={(e) => setPrice(e.target.value)} placeholder="New price" />
+      <Button type="submit" variant="line" disabled={busy}>
+        {busy ? "Checking the floor…" : "Update price"}
+      </Button>
+      {error ? <p className="text-sm text-down">{error}</p> : null}
+    </form>
   );
 }

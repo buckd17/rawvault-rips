@@ -12,7 +12,6 @@ import {
   cancelDeal,
   dealLabel,
   getDeal,
-  markPaid,
   markReceived,
   markShipped,
   postDealMessage,
@@ -135,46 +134,16 @@ function DealPage() {
               <p className="mt-2 text-sm tabular-nums">{money(deal.priceCents)}</p>
             </header>
             <section className="panel flex flex-col gap-2 p-4">
-              <p className="text-xs tracking-widest text-faint uppercase">The seller handles it</p>
-              <p className="text-sm">{deal.payNote}</p>
+              <p className="text-xs tracking-widest text-faint uppercase">Paid in the app</p>
               <p className="text-sm text-muted">
                 Ships from {deal.shipFrom}. {deal.shipNote}
               </p>
               <p className="text-xs text-faint">
-                {stripeReady
-                  ? "The card is charged in the app through Stripe. The seller is paid when they ship. Postage is still on them."
-                  : "RawVault does not process the payment, buy the postage, or reply for anyone. Say what you need in the thread."}
+                Stripe holds the charge until the outcome. Ship with tracking and the seller is paid 90%. Cash out instead and the buyer gets 80% back, the seller keeps 10%, and the platform keeps 10%.
               </p>
             </section>
 
-            {seller && deal.status === "committed" && !stripeReady ? (
-              <div className="flex flex-col gap-2 sm:flex-row">
-                <Button
-                  disabled={busy != null}
-                  onClick={() =>
-                    void run("paid", async () => {
-                      const res = await markPaid({ data: id });
-                      if (!res.ok) throw new Error(res.error);
-                    })
-                  }
-                >
-                  {busy === "paid" ? "Saving…" : "Payment is in"}
-                </Button>
-                <Button
-                  variant="line"
-                  disabled={busy != null}
-                  onClick={() =>
-                    void run("cancel", async () => {
-                      const res = await cancelDeal({ data: id });
-                      if (!res.ok) throw new Error(res.error);
-                    })
-                  }
-                >
-                  Cancel
-                </Button>
-              </div>
-            ) : null}
-            {seller && deal.status === "committed" && stripeReady ? (
+            {seller && deal.status === "committed" ? (
               <div className="flex flex-col gap-2 sm:flex-row">
                 <Button
                   variant="line"
@@ -203,19 +172,24 @@ function DealPage() {
                 </Button>
               </div>
             ) : null}
-            {!seller && deal.status === "committed" && stripeReady ? (
-              <Button
-                disabled={busy != null}
-                onClick={() =>
-                  void run("pay", async () => {
-                    const res = await startPackPay({ data: { orderId: id, origin: window.location.origin } });
-                    if (!res.ok) throw new Error(res.error);
-                    window.location.assign(res.url);
-                  })
-                }
-              >
-                {busy === "pay" ? "Opening checkout…" : `Pay ${money(deal.priceCents)} with card`}
-              </Button>
+            {!seller && deal.status === "committed" ? (
+              <>
+                <p className="text-sm text-muted">
+                  Wallet balance pays first, including deposits still on hold. A card covers the rest.
+                </p>
+                <Button
+                  disabled={busy != null}
+                  onClick={() =>
+                    void run("pay", async () => {
+                      const res = await startPackPay({ data: { orderId: id, origin: window.location.origin } });
+                      if (!res.ok) throw new Error(res.error);
+                      window.location.assign(res.url);
+                    })
+                  }
+                >
+                  {busy === "pay" ? "Opening checkout…" : `Pay ${money(deal.priceCents)}`}
+                </Button>
+              </>
             ) : null}
             {!seller && deal.status === "committed" ? (
               <Button
@@ -233,7 +207,7 @@ function DealPage() {
             ) : null}
             {!seller && deal.status === "committed" ? (
               <p className="text-sm text-muted">
-                {stripeReady ? "Pay with card, then rip it here. They ship what came out." : "Once they mark the money in, you rip it here. Then they ship what came out."}
+                Wallet balance pays first. A card covers the rest. After it clears, rip it here. They ship what came out.
               </p>
             ) : null}
             {seller && deal.status === "paid" ? (
@@ -316,7 +290,14 @@ function DealPage() {
                   {stack.map((card) => (
                     <li key={card.id} className="flex items-center justify-between gap-3 py-3">
                       <span className="min-w-0 truncate text-sm">{card.title}</span>
-                      <span className="shrink-0 text-xs text-faint">{card.tier}</span>
+                      <span className="flex shrink-0 items-center gap-3">
+                        {deal.status === "ripped" && card.vaultCardId ? (
+                          <Link to="/listings/new" search={{ card: card.vaultCardId }} className="text-xs text-steel">
+                            List
+                          </Link>
+                        ) : null}
+                        <span className="text-xs text-faint">{card.tier}</span>
+                      </span>
                     </li>
                   ))}
                 </ul>
@@ -336,12 +317,9 @@ function DealPage() {
             ) : null}
             {!seller && deal.status === "ripped" && !play ? (
               <section className="panel flex flex-col gap-3 p-4">
-                <p className="font-display text-2xl">Don’t want them?</p>
+                <p className="font-display text-2xl">Return cards (80% to wallet)</p>
                 <p className="text-sm text-muted">
-                  Sell the whole stack back for {money(deal.refundCents)}. That’s 80% of {money(deal.priceCents)}. The other {money(deal.houseCents)} is paid inside the app from the seller’s balance.
-                </p>
-                <p className="text-xs text-faint">
-                  The cards go back to the seller. They don’t ship. They pay the 20% from their balance in the app.
+                  Give the cards back. {money(deal.refundCents)} goes into your wallet. That is 80% of what you paid, and it can be withdrawn. The seller’s wallet gets 10%. The platform keeps 10%. The cards unlock in the seller’s vault. Vault value is never cashed out by itself.
                 </p>
                 <Button
                   variant="line"
@@ -355,15 +333,15 @@ function DealPage() {
                     })
                   }
                 >
-                  {busy === "sellback" ? "Sending them back…" : `Sell back · ${money(deal.refundCents)}`}
+                  {busy === "sellback" ? "Returning…" : `Return cards (80% to wallet)`}
                 </Button>
               </section>
             ) : null}
             {deal.status === "sellback" ? (
               <section className="panel flex flex-col gap-3 p-4">
-                <p className="font-display text-2xl">Sell-back</p>
+                <p className="font-display text-2xl">Cash out</p>
                 <p className="text-sm">
-                  Buyer gets {money(deal.refundCents)} from you. The {money(deal.houseCents)} cut is paid from your in-app balance.
+                  Buyer gets {money(deal.refundCents)} (80%). Seller keeps 10%. Platform keeps {money(deal.houseCents)} (10%). Don’t ship.
                 </p>
                 <p className="text-xs text-faint">
                   Cards are back in your vault if you are the seller. Don’t ship them. The cut stays in the app until it is paid out.

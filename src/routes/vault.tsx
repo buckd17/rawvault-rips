@@ -162,10 +162,15 @@ function VaultPage() {
           <p className="text-sm text-muted">Nothing in the vault. Scan a card or log one you already own.</p>
         ) : null}
         <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-          {data?.cards.map((card) => (
-            <li key={card.id}>
-              <Link to="/holding/$id" params={{ id: card.id }} className="panel block min-w-0 overflow-hidden p-2">
-                <div className="overflow-hidden rounded-sm bg-bg">
+          {data?.cards.map((card) => {
+            const locked = card.lock;
+            const className = cn(
+              "panel relative block min-w-0 overflow-hidden p-2",
+              locked && "opacity-60 grayscale",
+            );
+            const body = (
+              <>
+                <div className="relative overflow-hidden rounded-sm bg-bg">
                   {card.image ? (
                     <img src={card.image} alt="" className="card-photo aspect-[3/4] w-full object-contain" />
                   ) : (
@@ -178,6 +183,11 @@ function VaultPage() {
                       parallel=""
                     />
                   )}
+                  {locked ? (
+                    <span className="absolute inset-x-2 bottom-2 rounded-sm bg-black/75 px-2 py-1 text-center text-[11px] font-medium text-white">
+                      {locked.label}
+                    </span>
+                  ) : null}
                 </div>
                 <p className="mt-2 line-clamp-2 text-sm">{card.title}</p>
                 <p className="mt-1 text-sm tabular-nums">{money(card.valueCents)}</p>
@@ -186,9 +196,43 @@ function VaultPage() {
                     {signedMoney(card.plCents)}
                   </p>
                 ) : null}
-              </Link>
-            </li>
-          ))}
+              </>
+            );
+            if (locked?.reason === "pack") {
+              return (
+                <li key={card.id}>
+                  <Link to="/packs/$id" params={{ id: locked.refId }} className={className}>
+                    {body}
+                  </Link>
+                </li>
+              );
+            }
+            if (locked?.reason === "shipment") {
+              return (
+                <li key={card.id}>
+                  <Link to="/orders/$id" params={{ id: locked.refId }} className={className}>
+                    {body}
+                  </Link>
+                </li>
+              );
+            }
+            if (locked) {
+              return (
+                <li key={card.id}>
+                  <Link to="/listings/$id" params={{ id: locked.refId }} className={className}>
+                    {body}
+                  </Link>
+                </li>
+              );
+            }
+            return (
+              <li key={card.id}>
+                <Link to="/holding/$id" params={{ id: card.id }} className={className}>
+                  {body}
+                </Link>
+              </li>
+            );
+          })}
         </ul>
         {data && offset + data.cards.length < data.total ? (
           <Button

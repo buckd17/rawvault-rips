@@ -3,15 +3,15 @@ import { useEffect, useState } from "react";
 import { Shell } from "@/components/shell";
 import { Button, buttonClasses } from "@/components/ui/button";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
-import { confirmCheckout, getPlan, startCheckout } from "@/lib/rawvault/api";
+import { confirmCheckout, getPlan, openBillingPortal, startCheckout } from "@/lib/rawvault/api";
 import { getConnect, refreshConnect, startConnect, type ConnectState } from "@/lib/rawvault/connect";
-import { cashAppLabel } from "@/lib/rawvault/cashapp";
 import { errText, money } from "@/lib/rawvault/format";
 import { FREE_PACKS, FREE_SCANS, FREE_VAULT, MONTHLY_CENTS, PRO_PACKS, PRO_SCANS, YEARLY_CENTS } from "@/lib/rawvault/limits";
-import { addBalance, getProfit, getWallet, payPro, payoutProfit } from "@/lib/rawvault/pay";
+import { getProfit, payoutProfit } from "@/lib/rawvault/pay";
 import { getHouse } from "@/lib/rawvault/packs";
 import type { PlanInfo } from "@/lib/rawvault/types";
 import { useClientReady } from "@/lib/rawvault/use-ready";
+import { WHOP_CHECKOUT_URL, linkWhop } from "@/lib/rawvault/whop";
 
 export const Route = createFileRoute("/pricing")({
   component: PricingPage,
@@ -23,9 +23,14 @@ function PricingPage() {
   const [plan, setPlan] = useState<PlanInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
-  const [busy, setBusy] = useState<"month" | "year" | "house" | null>(null);
-  const [balance, setBalance] = useState<number | null>(null);
-  const [profit, setProfit] = useState<{ heldCents: number; paidCents: number } | null>(null);
+  const [busy, setBusy] = useState<"month" | "year" | "house" | "whop" | "portal" | null>(null);
+  const [profit, setProfit] = useState<{
+    heldCents: number;
+    paidCents: number;
+    pendingFeeCents: number;
+    subscriptionCents: number;
+    payout: string;
+  } | null>(null);
   const [stripe, setStripe] = useState<ConnectState | null>(null);
   const [houseMine, setHouseMine] = useState(false);
   const signedOut = ready && !isPending && !user;
@@ -38,7 +43,7 @@ function PricingPage() {
       if (session) {
         const confirmed = await confirmCheckout({ data: session });
         if (!cancel && !confirmed.ok) setError(confirmed.error);
-        if (!cancel && confirmed.ok) setNote("Pro is on. Billing is live.");
+        if (!cancel && confirmed.ok) setNote("Pro is on. Stripe confirmed the subscription.");
       }
       const next = await getPlan();
       if (!cancel) setPlan(next);
@@ -46,10 +51,18 @@ function PricingPage() {
       if (!cancel) setHouseMine(desk.mine);
       const connect = window.location.search.includes("connect=") ? await refreshConnect() : await getConnect();
       if (!cancel && connect && "configured" in connect) setStripe(connect);
-      const wallet = await getWallet();
-      if (!cancel) setBalance(wallet.balanceCents);
-      const books = await getProfit();
-      if (!cancel) setProfit({ heldCents: books.heldCents, paidCents: books.paidCents });
+      if (desk.mine) {
+        const books = await getProfit();
+        if (!cancel && books.ok) {
+          setProfit({
+            heldCents: books.heldCents,
+            paidCents: books.paidCents,
+            pendingFeeCents: books.pendingFeeCents,
+            subscriptionCents: books.subscriptionCents,
+            payout: books.payout,
+          });
+        }
+      }
     };
     run().catch((e) => {
       if (!cancel) setError(errText(e));
@@ -58,24 +71,6 @@ function PricingPage() {
       cancel = true;
     };
   }, [ready, user?.id]);
-
-  async function fund(cents: number) {
-    setBusy("house");
-    setError(null);
-    try {
-      const res = await addBalance({ data: cents });
-      if (!res.ok) {
-        setError(res.error);
-        return;
-      }
-      setBalance(res.balanceCents);
-      setNote("Added to your balance.");
-    } catch (e) {
-      setError(errText(e));
-    } finally {
-      setBusy(null);
-    }
-  }
 
   async function connectStripe() {
     setBusy("house");
@@ -98,30 +93,52 @@ function PricingPage() {
     setBusy(interval);
     setError(null);
     try {
-      if (stripe?.configured) {
-        const res = await startCheckout({ data: { interval, origin: window.location.origin } });
-        if (!res.ok) {
-          setError(res.error);
-          return;
-        }
-        if (res.url) {
-          window.location.assign(res.url);
-          return;
-        }
-        setNote("Creator account. Nothing was charged.");
-        setPlan(await getPlan());
-        return;
-      }
-      const res = await payPro({ data: interval });
+      const res = await startCheckout({ data: { interval, origin: window.location.origin } });
       if (!res.ok) {
         setError(res.error);
         return;
       }
-      setBalance(res.balanceCents);
-      setNote("Pro is paid from your balance. That fee is house profit.");
+      if (res.url) {
+        window.location.assign(res.url);
+        return;
+      }
+      setNote("Creator account. Pro is already on.");
       setPlan(await getPlan());
-      const books = await getProfit();
-      setProfit({ heldCents: books.heldCents, paidCents: books.paidCents });
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function manage() {
+    setBusy("portal");
+    setError(null);
+    try {
+      const res = await openBillingPortal({ data: window.location.origin });
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      window.location.assign(res.url);
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function linkExistingWhop() {
+    setBusy("whop");
+    setError(null);
+    try {
+      const res = await linkWhop();
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setNote("Whop membership linked. Pro is on.");
+      setPlan(await getPlan());
     } catch (e) {
       setError(errText(e));
     } finally {
@@ -138,15 +155,28 @@ function PricingPage() {
         setError(res.error);
         return;
       }
-      setNote(`${money(res.amountCents)} paid out to ${res.payout}.`);
+      setNote(`${money(res.amountCents)} marked recorded on the platform ledger${res.payout ? ` (${res.payout})` : ""}. Stripe still pays the platform bank on its own schedule.`);
       const books = await getProfit();
-      setProfit({ heldCents: books.heldCents, paidCents: books.paidCents });
+      if (books.ok) {
+        setProfit({
+          heldCents: books.heldCents,
+          paidCents: books.paidCents,
+          pendingFeeCents: books.pendingFeeCents,
+          subscriptionCents: books.subscriptionCents,
+          payout: books.payout,
+        });
+      }
     } catch (e) {
       setError(errText(e));
     } finally {
       setBusy(null);
     }
   }
+
+  const proSources = [
+    plan?.sources.stripe ? "Stripe" : "",
+    plan?.sources.whop ? "Whop" : "",
+  ].filter(Boolean);
 
   return (
     <Shell dock>
@@ -168,7 +198,7 @@ function PricingPage() {
               <li>{FREE_SCANS} scans a day</li>
               <li>{FREE_VAULT} vault entries</li>
               <li>{FREE_PACKS} open packs on the floor</li>
-              <li>Name, set, and desk value</li>
+              <li>Catalog match and sourced raw comps when the desks answer</li>
               <li>eBay and Whatnot search on every card</li>
               <li>Sponsor bar</li>
             </ul>
@@ -179,19 +209,26 @@ function PricingPage() {
               {money(MONTHLY_CENTS)}
               <span className="text-lg text-muted"> / mo</span>
             </p>
-            <p className="mt-1 text-sm text-muted">or {money(YEARLY_CENTS)} a year — two months on the house.</p>
+            <p className="mt-1 text-sm text-muted">or {money(YEARLY_CENTS)} a year.</p>
             <ul className="mt-4 space-y-2 text-sm text-muted">
               <li>{PRO_SCANS} scans a day, fair use</li>
-              <li>Low, average, and high on every card</li>
+              <li>Low, average, and high when sourced comps exist</li>
               <li>Price alerts, CSV export, no sponsor bar</li>
               <li>{PRO_PACKS} open packs on the floor</li>
               <li>Vault up to 2,000 entries</li>
             </ul>
             <div className="mt-4 flex flex-col gap-2">
-              {plan?.billing === "creator" ? (
-                <p className="text-sm">Creator account. No fee and no limits. Payouts on this page are yours.</p>
+              {plan?.sources.creator ? (
+                <p className="text-sm">Creator account. Pro is on and this account is not billed.</p>
               ) : plan?.pro ? (
-                <p className="text-sm">You’re on Pro. Paid from your balance.</p>
+                <>
+                  <p className="text-sm">You’re on Pro{proSources.length ? ` via ${proSources.join(" and ")}` : ""}.</p>
+                  {plan.sources.stripe ? (
+                    <Button variant="line" full disabled={busy != null} onClick={() => void manage()}>
+                      {busy === "portal" ? "Opening billing…" : "Manage or cancel in Stripe"}
+                    </Button>
+                  ) : null}
+                </>
               ) : signedOut ? (
                 <Link to="/login" className={buttonClasses("primary", true)}>
                   Sign in to start Pro
@@ -199,24 +236,33 @@ function PricingPage() {
               ) : (
                 <>
                   <Button full disabled={busy != null || !user} onClick={() => upgrade("month")}>
-                    {busy === "month" ? "Opening checkout…" : stripe?.configured ? `Pay with card · ${money(MONTHLY_CENTS)} / mo` : `Pay from balance · ${money(MONTHLY_CENTS)} / mo`}
+                    {busy === "month" ? "Opening checkout…" : `Pay with card · ${money(MONTHLY_CENTS)} / mo`}
                   </Button>
                   <Button variant="line" full disabled={busy != null || !user} onClick={() => upgrade("year")}>
-                    {busy === "year" ? "Opening checkout…" : stripe?.configured ? `Pay with card · ${money(YEARLY_CENTS)} / yr` : `Pay from balance · ${money(YEARLY_CENTS)} / yr`}
+                    {busy === "year" ? "Opening checkout…" : `Pay with card · ${money(YEARLY_CENTS)} / yr`}
                   </Button>
+                  <a className={buttonClasses("line", true)} href={WHOP_CHECKOUT_URL} target="_blank" rel="noreferrer">
+                    Buy on Whop
+                  </a>
+                  <Button variant="ghost" full disabled={busy != null || !user} onClick={() => void linkExistingWhop()}>
+                    {busy === "whop" ? "Checking Whop…" : "Already bought on Whop? Link it"}
+                  </Button>
+                  <p className="text-xs text-faint">
+                    Linking uses the email on this account and checks Whop from the server. Checkout on Whop should use that same email.
+                  </p>
                 </>
               )}
             </div>
           </article>
         </div>
         <p className="text-xs text-faint">
-          PSA, eBay, and Beckett buttons on a read open those desks. They are ready for affiliate ids when you have them.
+          Card pages link out to eBay search. A partner campaign id is added only when one is configured. Apple Pay and Google Pay show up in Stripe Checkout when the account and the device allow them.
         </p>
         {user ? (
           <section className="panel flex flex-col gap-3 p-4">
             <h2 className="font-display text-2xl">Stripe Connect</h2>
             <p className="text-sm text-muted">
-              Sellers connect a Stripe account. The buyer pays the pack by card. After it ships, that money transfers to the seller. Pro fees and the 20% on a sell-back stay on the platform.
+              Sellers connect a Stripe account. The buyer pays the pack by card. After it ships, that money transfers to the seller. Pro fees stay on the platform subscription.
             </p>
             {stripe?.accountId ? (
               <p className="text-sm">
@@ -231,30 +277,16 @@ function PricingPage() {
             </Button>
           </section>
         ) : null}
-        {user && !stripe?.configured ? (
+        {user && houseMine && profit ? (
           <section className="panel flex flex-col gap-3 p-4">
-            <h2 className="font-display text-2xl">Balance</h2>
-            <p className="font-display text-4xl tabular-nums">{balance == null ? "—" : money(balance)}</p>
-            <p className="text-sm text-muted">Stripe is off, so Pro and the 20% can still be paid from this balance.</p>
-            <div className="flex flex-wrap gap-2">
-              {[1000, 2500, 5000].map((cents) => (
-                <Button key={cents} variant="line" disabled={busy != null} onClick={() => void fund(cents)}>
-                  Add {money(cents)}
-                </Button>
-              ))}
-            </div>
-          </section>
-        ) : null}
-        {user && houseMine ? (
-          <section className="panel flex flex-col gap-3 p-4">
-            <h2 className="font-display text-2xl">Profit</h2>
+            <h2 className="font-display text-2xl">Platform revenue</h2>
             <p className="text-sm text-muted">
-              Card payments land in Stripe. This number is the house share already recorded in the app. Paying it out marks it sent to {cashAppLabel()}.
+              Subscriptions {money(profit.subscriptionCents)} already sit on the platform Stripe or Whop balance. Fees withdrawable {money(profit.heldCents)}. Fees pending a tracking number {money(profit.pendingFeeCents)}. Marking fees recorded does not start a transfer. Stripe pays the platform bank on its own payout schedule.
+              {profit.payout ? ` Note on file: ${profit.payout}.` : ""}
             </p>
-            <p className="font-display text-4xl tabular-nums">{profit ? money(profit.heldCents) : "—"}</p>
-            <p className="text-xs text-faint">Already paid out: {profit ? money(profit.paidCents) : "—"}</p>
-            <Button disabled={busy != null || !profit || profit.heldCents < 1} onClick={() => void payout()}>
-              {busy === "house" ? "Paying out…" : `Pay out to ${cashAppLabel()}`}
+            <p className="text-xs text-faint">Already marked recorded: {money(profit.paidCents)}</p>
+            <Button disabled={busy != null || profit.heldCents < 1} onClick={() => void payout()}>
+              {busy === "house" ? "Marking…" : "Mark withdrawable fees recorded"}
             </Button>
           </section>
         ) : null}

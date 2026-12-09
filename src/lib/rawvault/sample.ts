@@ -38,6 +38,12 @@ export function lukaSpecimen(): ScanView {
     summary:
       "Strong raw that stalls on the surface. A 9 is the bull case. A 10 is a story you tell yourself.",
     market,
+    identityStatus: "unverified",
+    catalog: null,
+    candidates: [],
+    providerNotes: [],
+    aiEstimate: null,
+    slab: false,
     frontImage: null,
     backImage: null,
     locked: false,

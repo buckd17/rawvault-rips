@@ -2,17 +2,22 @@ import { createServerFn } from "@tanstack/react-start";
 import { getSql, type Sql } from "@/lib/db";
 import { authMiddleware } from "@/lib/auth/middleware";
 import { cardQuery } from "@/lib/rawvault/affiliates";
-import { bookToMarket, matchBook, type CardQuery } from "@/lib/rawvault/comps-book";
-import { cashAppUrl } from "@/lib/rawvault/cashapp";
+import { confirmProSession, stripePortal, stripeStart } from "@/lib/rawvault/billing";
 import { grantCreator } from "@/lib/rawvault/creator";
+import { recomputePlan } from "@/lib/rawvault/entitlements";
 import { clip } from "@/lib/rawvault/format";
-import { caps, MONTHLY_CENTS, YEARLY_CENTS } from "@/lib/rawvault/limits";
+import { caps } from "@/lib/rawvault/limits";
+import { visibleLock } from "@/lib/rawvault/deal-math";
 import { extractJson, parseAi, VISION_PROMPT, type AiRead } from "@/lib/rawvault/parse-ai";
+import { resolveCard } from "@/lib/rawvault/resolve-card";
+import { applyStoredWhop } from "@/lib/rawvault/whop";
 import type {
   AlertRow,
   ApiFail,
+  CatalogMatch,
   DeskData,
   Holding,
+  IdentityBlob,
   MarketView,
   PlanInfo,
   ScanView,
@@ -21,6 +26,7 @@ import type {
   VaultList,
   VaultTile,
 } from "@/lib/rawvault/types";
+import { isRawCondition, looksLikeSlab } from "@/lib/rawvault/value-math";
 
 type Profile = {
   plan: string;
@@ -88,7 +94,8 @@ function buildTitle(parts: { year: string; setName: string; player: string; card
 }
 
 function pricePair(market: MarketView | null, _condition: string, manual: number | null) {
-  const raw = market?.ladder.raw ?? 0;
+  const sourced = market?.source === "sourced" && (market.compCount ?? 0) > 0;
+  const raw = sourced ? (market?.avg ?? market?.ladder.raw ?? 0) : 0;
   if (manual != null) return { raw, active: manual };
   return { raw, active: raw };
 }
@@ -127,10 +134,13 @@ function summarize(rows: SlimRow[], pro: boolean): Totals {
 
 async function ensureProfile(sql: Sql, userId: string): Promise<Profile> {
   await grantCreator(sql, userId);
+  const people = await sql<{ email: string | null }>`select email from "user" where id = ${userId}`;
+  if (people[0]?.email) await applyStoredWhop(sql, userId, people[0].email);
+  const flags = await recomputePlan(sql, userId);
   await sql`insert into vault_profiles (user_id) values (${userId}) on conflict (user_id) do nothing`;
   await sql`update vault_profiles set scans_today = 0, scans_day = current_date where user_id = ${userId} and scans_day <> current_date`;
   const rows = await sql<Profile>`select plan, billing, scans_today from vault_profiles where user_id = ${userId}`;
-  return rows[0] ?? { plan: "free", billing: "none", scans_today: 0 };
+  return rows[0] ?? { plan: flags.plan, billing: flags.billing, scans_today: 0 };
 }
 
 async function vaultCount(sql: Sql, userId: string): Promise<number> {
@@ -140,10 +150,12 @@ async function vaultCount(sql: Sql, userId: string): Promise<number> {
 
 async function loadPlan(sql: Sql, userId: string): Promise<PlanInfo> {
   const profile = await ensureProfile(sql, userId);
+  const flags = await recomputePlan(sql, userId);
   const cap = caps(profile.plan);
   return {
     plan: cap.plan,
-    billing: profile.billing || "none",
+    billing: flags.billing || profile.billing || "none",
+    sources: { stripe: flags.stripe, whop: flags.whop, creator: flags.creator },
     scansUsed: n(profile.scans_today),
     scanCap: cap.scanCap,
     vaultCount: await vaultCount(sql, userId),
@@ -184,7 +196,7 @@ async function callModel(content: unknown, maxTokens: number): Promise<string> {
       signal: AbortSignal.timeout(55000),
       body: JSON.stringify({
         model: "grok-4.5",
-        temperature: 0.2,
+        temperature: 0,
         max_tokens: maxTokens,
         messages: [
           { role: "system", content: "You return only JSON. No markdown." },
@@ -206,19 +218,33 @@ async function callModel(content: unknown, maxTokens: number): Promise<string> {
   throw new Error(`The vision desk failed (${lastStatus}). Try the photo again.`);
 }
 
-function applyBook(read: AiRead): { market: MarketView | null; source: string | null } {
-  const query: CardQuery = {
-    player: read.player,
-    setName: read.setName,
-    year: read.year,
-    cardNumber: read.cardNumber,
-    parallel: read.parallel,
-    variant: read.variant,
+function emptyIdentity(status: IdentityBlob["status"]): IdentityBlob {
+  return { status, catalog: null, candidates: [], providerNotes: [], aiEstimate: null };
+}
+
+function readIdentity(v: unknown): IdentityBlob {
+  const row = asJson<IdentityBlob>(v);
+  if (!row) return emptyIdentity("unread");
+  return {
+    status: row.status ?? "unread",
+    catalog: row.catalog ?? null,
+    candidates: Array.isArray(row.candidates) ? row.candidates : [],
+    providerNotes: Array.isArray(row.providerNotes) ? row.providerNotes : [],
+    aiEstimate: row.aiEstimate ?? null,
+    confirmed: row.confirmed === true,
   };
-  const hit = matchBook(query);
-  if (hit) return { market: bookToMarket(hit), source: "book" };
-  if (read.market) return { market: read.market, source: "model" };
-  return { market: null, source: null };
+}
+
+function identityQuery(read: AiRead) {
+  return {
+    game: read.sport || read.category,
+    year: read.year,
+    setName: read.setName,
+    player: read.player,
+    number: read.cardNumber,
+    parallel: read.parallel,
+    category: read.category,
+  };
 }
 
 function toScanView(row: Record<string, unknown>, pro: boolean): ScanView {
@@ -228,6 +254,7 @@ function toScanView(row: Record<string, unknown>, pro: boolean): ScanView {
   const cardNumber = String(row.card_number ?? "");
   const parallel = String(row.parallel ?? "");
   const market = presentMarket(asJson<MarketView>(row.market), pro);
+  const identity = readIdentity(row.identity);
   const subgrades = (asJson<Subgrade[]>(row.subgrades) ?? []).map((s) => ({
     key: clip(s.key, 24),
     label: clip(s.label, 24),
@@ -260,6 +287,12 @@ function toScanView(row: Record<string, unknown>, pro: boolean): ScanView {
     defectNotes: pro ? defects : defects.slice(0, 1),
     summary,
     market,
+    identityStatus: identity.status,
+    catalog: identity.catalog,
+    candidates: identity.candidates,
+    providerNotes: identity.providerNotes,
+    aiEstimate: identity.aiEstimate,
+    slab: Boolean(row.slab) || identity.status === "slab",
     frontImage: safeImage(row.front_image),
     backImage: safeImage(row.back_image),
     locked: !pro,
@@ -378,21 +411,44 @@ export const scanCard = createServerFn({ method: "POST" })
       }
       const text = await callModel(content, 1400);
       const read = parseAi(extractJson(text));
-      const priced = applyBook(read);
+      const slab = read.slab || looksLikeSlab(`${read.variant} ${read.summary} ${read.parallel}`);
+      const aiEstimate =
+        !slab && read.market && read.market.ladder.raw > 0
+          ? { cents: read.market.ladder.raw, note: "AI estimate (unsourced). Hidden unless you open it." }
+          : null;
+      let identity = emptyIdentity(slab ? "slab" : "unverified");
+      let market: MarketView | null = null;
+      let marketSource: string | null = null;
+      if (!slab && read.identified) {
+        const resolved = await resolveCard(sql, identityQuery(read));
+        identity = {
+          status: resolved.status,
+          catalog: resolved.catalog,
+          candidates: resolved.candidates,
+          providerNotes: resolved.providerNotes,
+          aiEstimate,
+        };
+        market = resolved.market;
+        marketSource = resolved.market ? "sourced" : null;
+      } else {
+        identity = { ...identity, aiEstimate };
+      }
       const id = crypto.randomUUID();
       await sql`
         insert into scans (
           id, user_id, front_image, back_image, identified, category, sport, player, set_name,
           year, card_number, parallel, variant, rookie, confidence, subgrades, psa_estimate,
-          raw_score, psa10_prob, psa9_prob, psa8_prob, defect_notes, summary, market, market_source
+          raw_score, psa10_prob, psa9_prob, psa8_prob, defect_notes, summary, market, market_source,
+          identity, slab
         ) values (
-          ${id}, ${context.userId}, ${data.front}, ${data.back}, ${read.identified},
+          ${id}, ${context.userId}, ${data.front}, ${data.back}, ${read.identified && !slab},
           ${read.category}, ${read.sport}, ${read.player}, ${read.setName}, ${read.year},
           ${read.cardNumber}, ${read.parallel}, ${read.variant}, ${read.rookie},
           ${read.confidence}, ${JSON.stringify(read.subgrades)}::jsonb, ${read.psaEstimate},
           ${read.rawScore}, ${read.psa10}, ${read.psa9}, ${read.psa8},
           ${JSON.stringify(read.defectNotes)}::jsonb, ${read.summary},
-          ${priced.market ? JSON.stringify(priced.market) : null}::jsonb, ${priced.source}
+          ${market ? JSON.stringify(market) : null}::jsonb, ${marketSource},
+          ${JSON.stringify(identity)}::jsonb, ${slab}
         )
       `;
       return { ok: true, id };
@@ -423,11 +479,12 @@ export const getScan = createServerFn({ method: "POST" })
 
 export const saveScan = createServerFn({ method: "POST" })
   .validator((input: unknown) => {
-    const row = input && typeof input === "object" ? (input as { scanId?: unknown; purchase?: unknown }) : {};
+    const row = input && typeof input === "object" ? (input as { scanId?: unknown; purchase?: unknown; condition?: unknown }) : {};
     const scanId = typeof row.scanId === "string" ? row.scanId : "";
     if (!isId(scanId)) throw new Error("Missing read.");
     const purchase = typeof row.purchase === "string" ? row.purchase : "";
-    return { scanId, purchase };
+    const condition = isRawCondition(String(row.condition ?? "")) ? String(row.condition) : "raw";
+    return { scanId, purchase, condition };
   })
   .middleware([authMiddleware])
   .handler(async ({ context, data }): Promise<{ ok: true; id: string } | ApiFail> => {
@@ -451,7 +508,7 @@ export const saveScan = createServerFn({ method: "POST" })
     const purchase = parseDollars(data.purchase);
     if (data.purchase.trim() && purchase == null) return fail("Purchase price is not a number.");
     const market = asJson<MarketView>(scan.market);
-    const prices = pricePair(market, "raw", null);
+    const prices = pricePair(market, data.condition, null);
     const id = crypto.randomUUID();
     const player = String(scan.player ?? "");
     const setName = String(scan.set_name ?? "");
@@ -461,16 +518,18 @@ export const saveScan = createServerFn({ method: "POST" })
       insert into vault_cards (
         id, user_id, scan_id, title, player, set_name, year, card_number, parallel, category, sport,
         image, condition, qty, purchase_cents, raw_cents, active_cents, market, market_source, notes,
-        psa_estimate, psa10_prob, psa9_prob, psa8_prob, summary
+        psa_estimate, psa10_prob, psa9_prob, psa8_prob, summary, identity, slab
       ) values (
         ${id}, ${context.userId}, ${data.scanId},
         ${buildTitle({ year, setName, player, cardNumber })},
         ${player}, ${setName}, ${year}, ${cardNumber}, ${String(scan.parallel ?? "")},
         ${String(scan.category ?? "")}, ${String(scan.sport ?? "")}, ${safeImage(scan.front_image)},
-        ${"raw"}, ${1}, ${purchase}, ${prices.raw}, ${prices.active},
+        ${data.condition}, ${1}, ${purchase}, ${prices.raw}, ${prices.active},
         ${market ? JSON.stringify(market) : null}::jsonb, ${scan.market_source ?? null}, ${""},
         ${nOrNull(scan.psa_estimate)}, ${nOrNull(scan.psa10_prob)}, ${nOrNull(scan.psa9_prob)},
-        ${nOrNull(scan.psa8_prob)}, ${clip(scan.summary, 500)}
+        ${nOrNull(scan.psa8_prob)}, ${clip(scan.summary, 500)},
+        ${scan.identity == null ? null : JSON.stringify(asJson(scan.identity) ?? scan.identity)}::jsonb,
+        ${Boolean(scan.slab)}
       )
     `;
     await sql`update scans set in_vault = true where id = ${data.scanId} and user_id = ${context.userId}`;
@@ -522,28 +581,27 @@ export const addManual = createServerFn({ method: "POST" })
     const manual = parseDollars(data.manual);
     if (data.purchase.trim() && purchase == null) return fail("Purchase price is not a number.");
     if (data.manual.trim() && manual == null) return fail("Manual value is not a number.");
-    const hit = matchBook({
-      player: data.player,
-      setName: data.setName,
-      year: data.year,
-      cardNumber: data.cardNumber,
-      parallel: data.parallel,
-      variant: "",
-    });
-    const market = hit ? bookToMarket(hit) : null;
-    const prices = pricePair(market, "raw", manual);
+    const identity: IdentityBlob = {
+      status: "unverified",
+      catalog: null,
+      candidates: [],
+      providerNotes: ["Added by hand. Verify to match a catalog and a sold raw price."],
+      aiEstimate: null,
+      confirmed: false,
+    };
     const id = crypto.randomUUID();
     await sql`
       insert into vault_cards (
         id, user_id, title, player, set_name, year, card_number, parallel, category, sport, image,
-        condition, qty, purchase_cents, manual_cents, raw_cents, active_cents, market, market_source, notes
+        condition, qty, purchase_cents, manual_cents, raw_cents, active_cents, market, market_source, notes,
+        identity, slab
       ) values (
         ${id}, ${context.userId},
         ${buildTitle(data)},
         ${data.player}, ${data.setName}, ${data.year}, ${data.cardNumber}, ${data.parallel},
-        ${data.category}, ${data.sport}, ${data.image}, ${"raw"}, ${1}, ${purchase}, ${manual},
-        ${prices.raw}, ${prices.active}, ${market ? JSON.stringify(market) : null}::jsonb,
-        ${market ? "book" : null}, ${""}
+        ${data.category}, ${data.sport}, ${data.image}, ${"raw"}, ${1}, ${purchase}, ${null},
+        ${0}, ${0}, ${null}::jsonb,
+        ${null}, ${"Unverified. Needs a catalog match and a sold raw price before it can be packed or listed."}, ${JSON.stringify(identity)}::jsonb, ${false}
       )
     `;
     return { ok: true, id };
@@ -591,26 +649,42 @@ export const listVault = createServerFn({ method: "POST" })
       purchase_cents: number | null;
       raw_cents: number;
       active_cents: number;
+      lock_reason: string | null;
+      lock_label: string | null;
+      lock_ref: string | null;
     }>`
-      select id, title, player, year, set_name, card_number, category, image, qty, condition,
-             purchase_cents, raw_cents, active_cents
-      from vault_cards
-      where user_id = ${context.userId}
+      select v.id, v.title, v.player, v.year, v.set_name, v.card_number, v.category, v.image, v.qty, v.condition,
+             v.purchase_cents, v.raw_cents, v.active_cents, l.reason as lock_reason, l.label as lock_label, l.ref_id as lock_ref
+      from vault_cards v
+      left join card_locks l on l.vault_card_id = v.id
+      where v.user_id = ${context.userId}
         and (${data.category} = '' or category = ${data.category})
         and (
-          ${data.q} = '' or title ilike ${like} or set_name ilike ${like}
-          or year ilike ${like} or card_number ilike ${like} or player ilike ${like}
+          ${data.q} = '' or v.title ilike ${like} or v.set_name ilike ${like}
+          or v.year ilike ${like} or v.card_number ilike ${like} or v.player ilike ${like}
         )
       order by
         case when ${data.sort} = 'value'
-          then (case when ${plan.pro} then active_cents else raw_cents end)
+          then (case when ${plan.pro} then v.active_cents else v.raw_cents end)
           else 0 end desc,
-        created_at desc
+        v.created_at desc
       limit 24 offset ${data.offset}
     `;
     const cards: VaultTile[] = rows.map((row) => {
       const value = plan.pro ? n(row.active_cents) : n(row.raw_cents);
       const qty = Math.max(1, n(row.qty));
+      const rawReason = String(row.lock_reason ?? "");
+      const reason: "pack" | "listing" | "shipment" | null =
+        rawReason === "pack" || rawReason === "listing" || rawReason === "shipment" ? rawReason : null;
+      const lock = reason
+        ? {
+            reason,
+            label:
+              row.lock_label ||
+              (reason === "listing" ? "Listed for sale" : reason === "shipment" ? "Awaiting shipment" : "In pack"),
+            refId: row.lock_ref ?? "",
+          }
+        : null;
       return {
         id: row.id,
         title: row.title,
@@ -624,6 +698,7 @@ export const listVault = createServerFn({ method: "POST" })
         qty,
         condition: row.condition ?? "raw",
         plCents: row.purchase_cents == null ? null : (value - n(row.purchase_cents)) * qty,
+        lock: visibleLock(context.userId, context.userId, lock),
       };
     });
     return { plan, totals: summarize(slim, plan.pro), cards, total: n(totalRows[0]?.n) };
@@ -631,6 +706,7 @@ export const listVault = createServerFn({ method: "POST" })
 
 function toHolding(row: Record<string, unknown>, pro: boolean): Holding {
   const market = presentMarket(asJson<MarketView>(row.market), pro);
+  const identity = readIdentity(row.identity);
   const value = pro ? n(row.active_cents) : n(row.raw_cents);
   const player = String(row.player ?? "");
   const setName = String(row.set_name ?? "");
@@ -658,6 +734,12 @@ function toHolding(row: Record<string, unknown>, pro: boolean): Holding {
     alertBelow: pro ? nOrNull(row.alert_below_cents) : null,
     market,
     marketSource: row.market_source == null ? null : String(row.market_source),
+    identityStatus: identity.status,
+    catalog: identity.catalog,
+    candidates: identity.candidates,
+    providerNotes: identity.providerNotes,
+    aiEstimate: identity.aiEstimate,
+    slab: Boolean(row.slab) || identity.status === "slab",
     psaEstimate: nOrNull(row.psa_estimate),
     psa10: pro ? nOrNull(row.psa10_prob) : null,
     psa9: pro ? nOrNull(row.psa9_prob) : null,
@@ -690,7 +772,7 @@ function parseUpdate(input: unknown) {
   const row = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
   const id = typeof row.id === "string" ? row.id : "";
   if (!isId(id)) throw new Error("Missing card.");
-  const condition = ["raw", "lp", "mp", "hp", "dmg"].includes(String(row.condition)) ? String(row.condition) : "raw";
+  const condition = isRawCondition(String(row.condition)) ? String(row.condition) : "raw";
   return {
     id,
     title: clip(row.title, 120),
@@ -815,62 +897,151 @@ export const repriceHolding = createServerFn({ method: "POST" })
     return id;
   })
   .middleware([authMiddleware])
-  .handler(async ({ context, data: id }): Promise<{ ok: true; mode: "book" | "model" } | ApiFail> => {
+  .handler(async ({ context, data: id }): Promise<{ ok: true; mode: "sourced" | "none" } | ApiFail> => {
     const sql = await getSql();
-    const plan = await loadPlan(sql, context.userId);
     const rows = await sql<Record<string, unknown>>`
       select * from vault_cards where id = ${id} and user_id = ${context.userId}
     `;
     const card = rows[0];
     if (!card) return fail("That card is not in your vault.", "missing");
-    const hit = matchBook({
-      player: String(card.player ?? ""),
-      setName: String(card.set_name ?? ""),
-      year: String(card.year ?? ""),
-      cardNumber: String(card.card_number ?? ""),
-      parallel: String(card.parallel ?? ""),
-      variant: "",
-    });
-    if (hit || card.market_source === "book") {
-      const market = hit ? bookToMarket(hit) : asJson<MarketView>(card.market);
-      if (market && hit) {
-        const prices = pricePair(market, String(card.condition ?? "raw"), nOrNull(card.manual_cents));
-        await sql`
-          update vault_cards set market = ${JSON.stringify(market)}::jsonb, market_source = 'book',
-            raw_cents = ${prices.raw}, active_cents = ${prices.active}, updated_at = now()
-          where id = ${id} and user_id = ${context.userId}
-        `;
-      }
-      return { ok: true, mode: "book" };
-    }
-    if (!plan.pro) return fail("Model repricing is a Pro tool.", "pro");
-    const charged = await chargeScan(sql, context.userId, plan.scanCap);
-    if (charged == null) return fail("No scans left today for a reprice.", "quota");
-    try {
-      const title = String(card.title ?? "");
-      const text = await callModel(
-        `Estimate a conservative USD market band for this exact trading card: ${title}. Parallel: ${String(card.parallel ?? "base")}. Return ONLY JSON with rawMedian, rawAvg, rawLow, rawHigh, history (8 numbers, oldest first), asOfNote. Do not invent specific sold listings or grades.`,
-        700,
-      );
-      const parsed = extractJson(text);
-      const bag = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
-      const marketBody = "rawMedian" in bag || "raw" in bag ? bag : (bag.market ?? bag);
-      const read = parseAi({ identified: true, player: card.player, market: marketBody });
-      if (!read.market) {
-        await refundScan(sql, context.userId);
-        return fail("The model did not return a usable band.", "ai");
-      }
-      const prices = pricePair(read.market, String(card.condition ?? "raw"), nOrNull(card.manual_cents));
-      await sql`
-        update vault_cards set market = ${JSON.stringify(read.market)}::jsonb, market_source = 'model',
-          raw_cents = ${prices.raw}, active_cents = ${prices.active}, updated_at = now()
-        where id = ${id} and user_id = ${context.userId}
-      `;
-      return { ok: true, mode: "model" };
-    } catch (error) {
-      await refundScan(sql, context.userId);
-      return fail(error instanceof Error ? error.message : "Reprice failed.", "ai");
-    }
+    if (Boolean(card.slab)) return fail("RawVault prices raw cards. This photo looks like a slab.");
+    const resolved = await resolveCard(
+      sql,
+      {
+        game: String(card.sport ?? card.category ?? ""),
+        year: String(card.year ?? ""),
+        setName: String(card.set_name ?? ""),
+        player: String(card.player ?? ""),
+        number: String(card.card_number ?? ""),
+        parallel: String(card.parallel ?? ""),
+        category: String(card.category ?? ""),
+      },
+      { force: true },
+    );
+    const identity: IdentityBlob = {
+      status: resolved.status,
+      catalog: resolved.catalog,
+      candidates: resolved.candidates,
+      providerNotes: resolved.providerNotes,
+      aiEstimate: readIdentity(card.identity).aiEstimate,
+    };
+    const prices = pricePair(resolved.market, String(card.condition ?? "raw"), nOrNull(card.manual_cents));
+    await sql`
+      update vault_cards set
+        market = ${resolved.market ? JSON.stringify(resolved.market) : null}::jsonb,
+        market_source = ${resolved.market ? "sourced" : null},
+        identity = ${JSON.stringify(identity)}::jsonb,
+        raw_cents = ${prices.raw},
+        active_cents = ${prices.active},
+        updated_at = now()
+      where id = ${id} and user_id = ${context.userId}
+    `;
+    return { ok: true, mode: resolved.market ? "sourced" : "none" };
+  });
+
+export const confirmCatalog = createServerFn({ method: "POST" })
+  .validator((input: unknown) => {
+    const row = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
+    const scanId = typeof row.scanId === "string" ? row.scanId : "";
+    const source = typeof row.source === "string" ? row.source : "";
+    const catalogId = typeof row.catalogId === "string" ? row.catalogId : "";
+    if (!isId(scanId) || !source || !catalogId) throw new Error("Missing catalog choice.");
+    return { scanId, source, catalogId };
+  })
+  .middleware([authMiddleware])
+  .handler(async ({ context, data }): Promise<{ ok: true } | ApiFail> => {
+    const sql = await getSql();
+    const rows = await sql<Record<string, unknown>>`
+      select * from scans where id = ${data.scanId} and user_id = ${context.userId}
+    `;
+    const scan = rows[0];
+    if (!scan) return fail("That read is not on this desk.", "missing");
+    const identity = readIdentity(scan.identity);
+    const pinned = identity.candidates.find((candidate) => candidate.source === data.source && candidate.id === data.catalogId);
+    if (!pinned) return fail("That candidate is not on this read.");
+    const resolved = await resolveCard(
+      sql,
+      {
+        game: String(scan.sport ?? scan.category ?? ""),
+        year: String(scan.year ?? ""),
+        setName: String(scan.set_name ?? ""),
+        player: String(scan.player ?? ""),
+        number: String(scan.card_number ?? ""),
+        parallel: String(scan.parallel ?? ""),
+        category: String(scan.category ?? ""),
+      },
+      { force: true, pinned },
+    );
+    const next: IdentityBlob = {
+      status: "matched",
+      catalog: pinned,
+      candidates: identity.candidates,
+      providerNotes: resolved.providerNotes,
+      aiEstimate: identity.aiEstimate,
+      confirmed: pinned.confidence !== "low" && (resolved.market?.compCount ?? 0) > 0,
+    };
+    await sql`
+      update scans set
+        identified = true,
+        slab = false,
+        identity = ${JSON.stringify(next)}::jsonb,
+        market = ${resolved.market ? JSON.stringify(resolved.market) : null}::jsonb,
+        market_source = ${resolved.market ? "sourced" : null}
+      where id = ${data.scanId} and user_id = ${context.userId}
+    `;
+    return { ok: true };
+  });
+
+export const verifyCard = createServerFn({ method: "POST" })
+  .validator((input: unknown) => {
+    const id = typeof input === "string" ? input : "";
+    if (!isId(id)) throw new Error("Missing card.");
+    return id;
+  })
+  .middleware([authMiddleware])
+  .handler(async ({ context, data: cardId }): Promise<{ ok: true } | ApiFail> => {
+    const sql = await getSql();
+    const rows = await sql<Record<string, unknown>>`
+      select * from vault_cards where id = ${cardId} and user_id = ${context.userId}
+    `;
+    const card = rows[0];
+    if (!card) return fail("That card is not in your vault.", "missing");
+    const resolved = await resolveCard(
+      sql,
+      {
+        game: String(card.sport ?? card.category ?? ""),
+        year: String(card.year ?? ""),
+        setName: String(card.set_name ?? ""),
+        player: String(card.player ?? ""),
+        number: String(card.card_number ?? ""),
+        parallel: String(card.parallel ?? ""),
+        category: String(card.category ?? ""),
+      },
+      { force: true },
+    );
+    const sold = (resolved.market?.compCount ?? 0) > 0 && resolved.catalog != null && resolved.catalog.confidence !== "low";
+    const identity: IdentityBlob = {
+      status: resolved.status,
+      catalog: resolved.catalog,
+      candidates: resolved.candidates,
+      providerNotes: resolved.providerNotes,
+      aiEstimate: null,
+      confirmed: sold,
+    };
+    const prices = pricePair(sold ? resolved.market : null, "raw", null);
+    await sql`
+      update vault_cards set
+        market = ${sold && resolved.market ? JSON.stringify(resolved.market) : null}::jsonb,
+        market_source = ${sold ? "sourced" : null},
+        identity = ${JSON.stringify(identity)}::jsonb,
+        raw_cents = ${sold ? prices.raw : 0},
+        active_cents = ${sold ? prices.active : 0},
+        notes = ${sold ? "Verified." : "Needs verified price to pack"},
+        updated_at = now()
+      where id = ${cardId} and user_id = ${context.userId}
+    `;
+    if (!sold) return fail("Needs verified price to pack");
+    return { ok: true };
   });
 
 function csvCell(value: string | number | null): string {
@@ -936,55 +1107,22 @@ function parseCheckout(input: unknown): { interval: "month" | "year"; origin: st
 export const startCheckout = createServerFn({ method: "POST" })
   .validator(parseCheckout)
   .middleware([authMiddleware])
-  .handler(async ({ context, data }): Promise<{ ok: true; mode: "preview" | "stripe"; url?: string } | ApiFail> => {
+  .handler(async ({ context, data }): Promise<{ ok: true; mode: "stripe" | "creator"; url?: string } | ApiFail> => {
     const sql = await getSql();
-    await ensureProfile(sql, context.userId);
-    if (await grantCreator(sql, context.userId)) return { ok: true, mode: "preview" };
-    const key = process.env.STRIPE_SECRET_KEY;
-    if (!key) return fail("Pro is paid in the app. It settles to Cash App.", "cashapp");
-    const price =
-      data.interval === "year" ? process.env.STRIPE_PRICE_YEARLY : process.env.STRIPE_PRICE_MONTHLY;
-    const cents = data.interval === "year" ? YEARLY_CENTS : MONTHLY_CENTS;
-    let origin: URL;
+    const plan = await loadPlan(sql, context.userId);
+    if (plan.sources.creator) return { ok: true, mode: "creator" };
+    const people = await sql<{ email: string | null }>`select email from "user" where id = ${context.userId}`;
     try {
-      origin = new URL(data.origin);
-    } catch {
-      return fail("Checkout could not read this site.", "stripe");
+      const started = await stripeStart({
+        userId: context.userId,
+        interval: data.interval,
+        origin: data.origin,
+        email: people[0]?.email ?? null,
+      });
+      return { ok: true, mode: "stripe", url: started.url };
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : "Stripe checkout failed.", "stripe");
     }
-    if (origin.protocol !== "http:" && origin.protocol !== "https:") {
-      return fail("Checkout could not read this site.", "stripe");
-    }
-    const base = origin.origin;
-    const success = `${base}/pricing?session_id={CHECKOUT_SESSION_ID}`;
-    const body = new URLSearchParams();
-    body.set("mode", "subscription");
-    body.set("cancel_url", `${base}/pricing`);
-    body.set("client_reference_id", context.userId);
-    body.set("metadata[kind]", "pro");
-    body.set("metadata[user_id]", context.userId);
-    body.set("line_items[0][quantity]", "1");
-    if (price) {
-      body.set("line_items[0][price]", price);
-    } else {
-      body.set("line_items[0][price_data][currency]", "usd");
-      body.set("line_items[0][price_data][unit_amount]", String(cents));
-      body.set("line_items[0][price_data][recurring][interval]", data.interval === "year" ? "year" : "month");
-      body.set("line_items[0][price_data][product_data][name]", "RawVault Rips Pro");
-    }
-    const payload = `${body.toString()}&success_url=${encodeURIComponent(success).replace("%7BCHECKOUT_SESSION_ID%7D", "{CHECKOUT_SESSION_ID}")}`;
-    const res = await fetch("https://api.stripe.com/v1/checkout/sessions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${key}`,
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body: payload,
-    });
-    const json = (await res.json()) as { url?: string; error?: { message?: string } };
-    if (!res.ok || !json.url) {
-      return fail(clip(json.error?.message, 180) || "Stripe checkout failed.", "stripe");
-    }
-    return { ok: true, mode: "stripe", url: json.url };
   });
 
 export const confirmCheckout = createServerFn({ method: "POST" })
@@ -995,59 +1133,22 @@ export const confirmCheckout = createServerFn({ method: "POST" })
   })
   .middleware([authMiddleware])
   .handler(async ({ context, data: sessionId }): Promise<{ ok: true } | ApiFail> => {
-    const key = process.env.STRIPE_SECRET_KEY;
-    if (!key) return fail("Stripe is not connected.", "stripe");
-    const res = await fetch(`https://api.stripe.com/v1/checkout/sessions/${sessionId}`, {
-      headers: { Authorization: `Bearer ${key}` },
-    });
-    const json = (await res.json()) as {
-      client_reference_id?: string;
-      payment_status?: string;
-      status?: string;
-    };
-    if (!res.ok) return fail("Could not confirm that checkout.", "stripe");
-    if (json.client_reference_id !== context.userId) return fail("That checkout is not yours.", "stripe");
-    if (json.payment_status !== "paid" && json.status !== "complete") {
-      return fail("Checkout is not paid yet.", "stripe");
+    const sql = await getSql();
+    try {
+      return await confirmProSession(sql, context.userId, sessionId);
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : "Could not confirm that checkout.", "stripe");
     }
-    const sql = await getSql();
-    await ensureProfile(sql, context.userId);
-    await sql`update vault_profiles set plan = 'pro', billing = 'stripe' where user_id = ${context.userId}`;
-    return { ok: true };
   });
 
-export const openHouseCharge = createServerFn({ method: "POST" })
-  .validator(parseCheckout)
+export const openBillingPortal = createServerFn({ method: "POST" })
+  .validator((input: unknown) => (typeof input === "string" ? input : ""))
   .middleware([authMiddleware])
-  .handler(async ({ context, data }): Promise<{ ok: true; id: string; amountCents: number; settleUrl: string } | ApiFail> => {
-    const sql = await getSql();
-    await ensureProfile(sql, context.userId);
-    const amountCents = data.interval === "year" ? YEARLY_CENTS : MONTHLY_CENTS;
-    const id = crypto.randomUUID();
-    const kind = data.interval === "year" ? "pro_year" : "pro_month";
-    await sql`
-      insert into house_payments (id, user_id, kind, ref_id, amount_cents, status)
-      values (${id}, ${context.userId}, ${kind}, ${null}, ${amountCents}, 'due')
-    `;
-    return { ok: true, id, amountCents, settleUrl: cashAppUrl(amountCents) };
-  });
-
-export const markHouseChargeSent = createServerFn({ method: "POST" })
-  .validator((input: unknown) => {
-    const id = typeof input === "string" ? input : "";
-    if (id.length < 8) throw new Error("Missing charge.");
-    return id;
-  })
-  .middleware([authMiddleware])
-  .handler(async ({ context, data: id }): Promise<{ ok: true } | ApiFail> => {
-    const sql = await getSql();
-    const rows = await sql<{ id: string }>`
-      update house_payments set status = 'sent'
-      where id = ${id} and user_id = ${context.userId} and status = 'due' and kind in ('pro_month', 'pro_year')
-      returning id
-    `;
-    if (!rows[0]) return fail("That Pro charge is not open.");
-    await ensureProfile(sql, context.userId);
-    await sql`update vault_profiles set plan = 'pro', billing = 'cashapp' where user_id = ${context.userId}`;
-    return { ok: true };
+  .handler(async ({ context, data: origin }): Promise<{ ok: true; url: string } | ApiFail> => {
+    try {
+      const session = await stripePortal({ userId: context.userId, origin });
+      return { ok: true, url: session.url };
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : "Billing portal failed.", "stripe");
+    }
   });

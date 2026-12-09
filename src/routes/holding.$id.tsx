@@ -8,6 +8,7 @@ import { deleteHolding, getHolding, repriceHolding, updateHolding } from "@/lib/
 import { ebayActiveUrl, ebaySoldUrl, whatnotUrl } from "@/lib/rawvault/affiliates";
 import { centsToInput, errText, money } from "@/lib/rawvault/format";
 import type { Holding } from "@/lib/rawvault/types";
+import { RAW_CONDITIONS } from "@/lib/rawvault/value-math";
 import { useClientReady } from "@/lib/rawvault/use-ready";
 
 export const Route = createFileRoute("/holding/$id")({
@@ -84,10 +85,44 @@ function HoldingPage() {
           <div className="flex flex-col gap-4">
             <header>
               <h1 className="font-display text-4xl">{card.title}</h1>
-              <p className="mt-2 font-display text-4xl tabular-nums">{money(card.valueCents)}</p>
+              {card.slab ? (
+                <p className="mt-2 text-sm">RawVault is for raw cards. This one looks like a slab, so it is not priced.</p>
+              ) : card.market?.source === "sourced" && (card.market.compCount ?? 0) > 0 ? (
+                <p className="mt-2 font-display text-4xl tabular-nums">{money(card.manualCents ?? card.market.avg ?? card.valueCents)}</p>
+              ) : card.manualCents != null ? (
+                <p className="mt-2 font-display text-4xl tabular-nums">{money(card.manualCents)}</p>
+              ) : (
+                <p className="mt-2 font-display text-4xl">No sourced price yet</p>
+              )}
               {card.summary ? <p className="mt-2 text-sm text-muted">{card.summary}</p> : null}
             </header>
-            {card.market ? <p className="text-sm text-muted">{card.market.note}</p> : null}
+            <Link to="/listings/new" search={{ card: card.id }} className="text-sm text-steel">
+              List for sale
+            </Link>
+            {card.catalog ? (
+              <p className="text-sm">
+                Identified from{" "}
+                <a className="text-steel" href={card.catalog.url} target="_blank" rel="noreferrer">
+                  {card.catalog.sourceLabel}: {card.catalog.name}
+                </a>
+                <span className="text-muted"> · {card.catalog.confidence} match</span>
+              </p>
+            ) : card.identityStatus === "unverified" ? (
+              <p className="text-sm text-muted">Unverified ID. Confirm a candidate on the original read.</p>
+            ) : null}
+            {card.market?.source === "sourced" && card.market.links && card.market.links.length > 0 ? (
+              <ul className="flex flex-col gap-1 text-sm">
+                {card.market.links.map((link) => (
+                  <li key={`${link.url}-${link.cents}`}>
+                    <a className="text-steel" href={link.url} target="_blank" rel="noreferrer">
+                      Valued from {link.source}: {link.label}
+                    </a>
+                    <span className="text-muted"> · {money(link.cents)}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            {card.market?.source === "sourced" ? <p className="text-sm text-muted">{card.market.note}</p> : null}
             <Editor
               key={card.id + card.valueCents}
               card={card}
@@ -128,9 +163,9 @@ function HoldingPage() {
                       if (!res.ok) setError(res.error);
                       else {
                         setNote(
-                          res.mode === "book"
-                            ? "Desk book snapshot. Not a live tape."
-                            : "Model band refreshed. One scan used.",
+                          res.mode === "sourced"
+                            ? "Sourced comps refreshed."
+                            : "No sourced price yet. Search links are still on the card.",
                         );
                         await reload();
                       }
@@ -197,7 +232,7 @@ function Editor({
   }) => void;
 }) {
   const [title, setTitle] = useState(card.title);
-  const [condition, setCondition] = useState(["raw", "lp", "mp", "hp", "dmg"].includes(card.condition) ? card.condition : "raw");
+  const [condition, setCondition] = useState(RAW_CONDITIONS.some((row) => row.id === card.condition) ? card.condition : "raw");
   const [qty, setQty] = useState(String(card.qty));
   const [purchase, setPurchase] = useState(centsToInput(card.purchaseCents));
   const [manual, setManual] = useState(centsToInput(card.manualCents));
@@ -232,22 +267,18 @@ function Editor({
       <Field label="Paid">
         <input className={controlClass} inputMode="decimal" value={purchase} onChange={(e) => setPurchase(e.target.value)} />
       </Field>
-      <Field label="Manual value" hint="Overrides the band. Clear it to use the desk price.">
+      <Field label="Manual value" hint="Your own number. Clear it to use the sourced band.">
         <input className={controlClass} inputMode="decimal" value={manual} onChange={(e) => setManual(e.target.value)} />
       </Field>
-      {card.pro ? (
-        <Field label="Condition" hint="A note on the card. It does not change the value.">
+        <Field label="Condition" hint="A label on the raw card. It does not change the comp band.">
           <select className={controlClass} value={condition} onChange={(e) => setCondition(e.target.value)}>
-            <option value="raw">Raw</option>
-            <option value="lp">Lightly played</option>
-            <option value="mp">Played</option>
-            <option value="hp">Heavy</option>
-            <option value="dmg">Damaged</option>
+            {RAW_CONDITIONS.map((row) => (
+              <option key={row.id} value={row.id}>
+                {row.label}
+              </option>
+            ))}
           </select>
         </Field>
-      ) : (
-        <p className="text-sm text-muted">Condition notes are on Pro. The value stays the desk price either way.</p>
-      )}
       {card.pro ? (
         <>
           <Field label="Alert above">
@@ -258,7 +289,7 @@ function Editor({
           </Field>
         </>
       ) : (
-        <p className="text-sm text-muted sm:col-span-2">Price alerts are a Pro tool. They watch the last desk price until you reprice.</p>
+        <p className="text-sm text-muted sm:col-span-2">Price alerts are a Pro tool. They watch the sourced price.</p>
       )}
       <label className="sm:col-span-2">
         <span className="mb-1.5 block text-xs font-medium tracking-wide text-muted">Notes</span>

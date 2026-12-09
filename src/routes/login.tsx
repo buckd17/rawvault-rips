@@ -1,10 +1,9 @@
 import { createFileRoute, Navigate } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Shell } from "@/components/shell";
 import { Button, controlClass, Field } from "@/components/ui/button";
 import { authClient, GROK_PROVIDERS, signIn } from "@/lib/auth/client";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
-import { ensureCreatorAccount } from "@/lib/rawvault/creator";
 import { errText } from "@/lib/rawvault/format";
 import { useClientReady } from "@/lib/rawvault/use-ready";
 
@@ -17,14 +16,10 @@ function LoginPage() {
   const { user, isPending } = useCurrentUserState();
   const [mode, setMode] = useState<"in" | "up">("in");
   const [name, setName] = useState("");
-  const [email, setEmail] = useState("buckd17@gmail.com");
+  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    void ensureCreatorAccount().catch(() => undefined);
-  }, []);
 
   if (ready && !isPending && user) return <Navigate to="/" />;
 

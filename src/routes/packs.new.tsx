@@ -4,7 +4,8 @@ import { Shell, SlabFace } from "@/components/shell";
 import { Button, controlClass, Field } from "@/components/ui/button";
 import { RedirectToSignIn } from "@/lib/auth/gates";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
-import { errText, money } from "@/lib/rawvault/format";
+import { dollarsToCents, errText, money } from "@/lib/rawvault/format";
+import { packValueCheck } from "@/lib/rawvault/deal-math";
 import { createPack, getSealSheet, type SealCard, type SealSheet, type Tier } from "@/lib/rawvault/packs";
 import { useClientReady } from "@/lib/rawvault/use-ready";
 import { cn } from "@/lib/utils";
@@ -28,8 +29,8 @@ function SealPage() {
   const [makerName, setMakerName] = useState("");
   const [shipFrom, setShipFrom] = useState("");
   const [shipNote, setShipNote] = useState("");
-  const [payNote, setPayNote] = useState("");
   const [busy, setBusy] = useState(false);
+  const [listed, setListed] = useState<Record<string, string>>({});
   const [seeded, setSeeded] = useState(false);
 
   useEffect(() => {
@@ -56,10 +57,17 @@ function SealPage() {
   }, [sheet, seeded]);
 
   const selected = useMemo(() => new Set(picked), [picked]);
-  const book = useMemo(() => {
+  const sourced = useMemo(() => {
     if (!sheet) return 0;
-    return sheet.cards.filter((card) => selected.has(card.id)).reduce((sum, card) => sum + card.valueCents, 0);
-  }, [sheet, selected]);
+    return picked.reduce((sum, id) => {
+      const typed = listed[id];
+      if (typed != null && typed.trim() !== "") return sum + (dollarsToCents(typed) ?? 0);
+      const card = sheet.cards.find((item) => item.id === id);
+      return sum + (card?.sourcedCents ?? 0);
+    }, 0);
+  }, [sheet, picked, listed]);
+  const priceCents = dollarsToCents(price) ?? 0;
+  const valueCheck = packValueCheck(sourced, priceCents);
 
   if (!ready || isPending) {
     return (
@@ -77,7 +85,7 @@ function SealPage() {
         if (windowId === id) setWindowId("");
         return current.filter((item) => item !== id);
       }
-      if (current.length >= 12) return current;
+      if (current.length >= 7) return current;
       return [...current, id];
     });
   }
@@ -95,11 +103,16 @@ function SealPage() {
           makerName,
           shipFrom,
           shipNote,
-          payNote,
+          payNote: "Paid with Stripe in RawVault.",
           cards: picked.map((id) => ({
             vaultCardId: id,
             tier: tiers[id] ?? "base",
-            windowed: windowId === id,
+            listed: (() => {
+              const typed = listed[id];
+              if (typed != null && typed.trim() !== "") return typed;
+              const card = sheet.cards.find((item) => item.id === id);
+              return card ? (card.sourcedCents / 100).toFixed(2) : "";
+            })(),
           })),
         },
       });
@@ -126,7 +139,7 @@ function SealPage() {
           </Link>
           <h1 className="mt-2 font-display text-5xl">Build a pack.</h1>
           <p className="mt-2 text-sm text-muted">
-            Pick cards already in your vault. Buyers see the count, the mix, and one window card if you pin one. You take the payment and you ship.
+            Pick 3 to 7 cards from your vault. Buyers see the name, the price, the count, and a guaranteed minimum of 40% of the price. The cards stay hidden until the rip.
           </p>
         </header>
         {error ? <p className="text-sm text-down">{error}</p> : null}
@@ -168,11 +181,17 @@ function SealPage() {
                   onToggle={() => toggle(card.id)}
                   onTier={(tier) => setTiers((current) => ({ ...current, [card.id]: tier }))}
                   onWindow={() => setWindowId(card.id)}
+                  listed={listed[card.id] ?? ""}
+                  onListed={(value) => setListed((current) => ({ ...current, [card.id]: value }))}
                 />
               ))}
             </ul>
             <p className="text-sm text-muted tabular-nums">
-              {picked.length} selected · your book {money(book)}. Buyers do not see this number.
+              {picked.length} selected · listed values {money(sourced)}. A pack holds 3 to 7 cards. The pack price is yours as long as those values are at least 40%.
+            </p>
+            <p className={valueCheck.ok || priceCents < 100 ? "text-sm text-muted" : "text-sm text-down"}>
+              Listed values {money(sourced)} are {priceCents > 0 ? `${valueCheck.percent}%` : "—"} of your price; you need at least 40%
+              {priceCents > 0 ? ` (${money(valueCheck.floorCents)})` : ""}. Buyers are guaranteed {money(sourced)}.
             </p>
             <form
               className="grid gap-4"
@@ -217,15 +236,7 @@ function SealPage() {
                   />
                 </Field>
               </div>
-              <Field label="How they pay you" hint="You collect it. RawVault never charges the card for a pack.">
-                <textarea
-                  className={cn(controlClass, "h-24 py-2")}
-                  value={payNote}
-                  onChange={(e) => setPayNote(e.target.value)}
-                  placeholder="Pay me in the thread. I ship after it clears. Do not mark it paid until the money is actually in."
-                />
-              </Field>
-              <Button type="submit" disabled={busy || capped || picked.length === 0}>
+              <Button type="submit" disabled={busy || capped || picked.length < 3 || picked.length > 7 || (priceCents >= 100 && !valueCheck.ok)}>
                 {busy ? "Building…" : "Put it up for sale"}
               </Button>
             </form>
@@ -244,6 +255,8 @@ function CardRow({
   onToggle,
   onTier,
   onWindow,
+  listed,
+  onListed,
 }: {
   card: SealCard;
   on: boolean;
@@ -252,6 +265,8 @@ function CardRow({
   onToggle: () => void;
   onTier: (tier: Tier) => void;
   onWindow: () => void;
+  listed: string;
+  onListed: (value: string) => void;
 }) {
   return (
     <li className={cn("panel grid gap-3 p-3 sm:grid-cols-[4.5rem_minmax(0,1fr)]", on && "bg-subtle")}>
@@ -274,7 +289,9 @@ function CardRow({
           <input type="checkbox" className="mt-1 size-4" checked={on} onChange={onToggle} />
           <span className="min-w-0">
             <span className="block truncate text-sm">{card.title}</span>
-            <span className="block text-xs tabular-nums text-faint">{money(card.valueCents)}</span>
+            <span className="block text-xs tabular-nums text-faint">
+              {card.topCents > 0 ? `Top sold raw ${money(card.topCents)}` : "Needs verified price to pack"}
+            </span>
           </span>
         </label>
         <div className="flex flex-wrap items-center gap-2">
@@ -299,6 +316,18 @@ function CardRow({
             />
             Window card
           </label>
+          {on ? (
+            <label className="flex items-center gap-2 text-sm">
+              <span className="text-muted">Listed value</span>
+              <input
+                className="h-11 w-24 rounded-sm border border-line bg-bg px-2"
+                inputMode="decimal"
+                value={listed}
+                placeholder={(card.sourcedCents / 100).toFixed(2)}
+                onChange={(e) => onListed(e.target.value)}
+              />
+            </label>
+          ) : null}
         </div>
       </div>
     </li>
