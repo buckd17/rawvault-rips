@@ -5,7 +5,7 @@ import { buttonClasses } from "@/components/ui/button";
 import { RedirectToSignIn } from "@/lib/auth/gates";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
 import { errText, money } from "@/lib/rawvault/format";
-import { dealLabel, getFloor, mixLine, type FloorData } from "@/lib/rawvault/packs";
+import { dealLabel, getFloor, type FloorData } from "@/lib/rawvault/packs";
 import { useClientReady } from "@/lib/rawvault/use-ready";
 
 export const Route = createFileRoute("/packs/")({
@@ -75,9 +75,10 @@ function PacksPage() {
                   </p>
                   <p className="mt-2 font-display text-3xl leading-tight">{pack.title}</p>
                   <p className="mt-2 text-sm text-muted">
-                    {pack.cardCount} {pack.cardCount === 1 ? "card" : "cards"} · {mixLine(pack.chase, pack.insert, pack.base)}
+                    {pack.cardCount} cards · {pack.makerName}
                   </p>
-                  <p className="mt-3 text-sm tabular-nums">{money(pack.priceCents)}</p>
+                  <p className="mt-2 text-sm tabular-nums">{money(pack.priceCents)}</p>
+                  <p className="mt-1 text-xs text-faint">Guaranteed minimum {money(pack.floorCents)}</p>
                 </Link>
               </li>
             ))}

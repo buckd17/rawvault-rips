@@ -1,9 +1,9 @@
 import { createServerFn } from "@tanstack/react-start";
 import { getSql, type Sql } from "@/lib/db";
 import { authMiddleware } from "@/lib/auth/middleware";
-import { cashAppLabel } from "@/lib/rawvault/cashapp";
-import { grantCreator } from "@/lib/rawvault/creator";
-import { MONTHLY_CENTS, YEARLY_CENTS } from "@/lib/rawvault/limits";
+import { housePayoutLabel } from "@/lib/rawvault/payout-note";
+import { isVerifiedCreator } from "@/lib/rawvault/creator";
+import { readCreatorBooks } from "@/lib/rawvault/platform-revenue";
 import type { ApiFail } from "@/lib/rawvault/types";
 
 function fail(error: string): ApiFail {
@@ -29,6 +29,10 @@ async function creditProfit(sql: Sql, amountCents: number, kind: string, refId: 
   `;
 }
 
+async function isHouseOwner(sql: Sql, userId: string) {
+  return isVerifiedCreator(sql, userId);
+}
+
 export const getWallet = createServerFn({ method: "GET" })
   .middleware([authMiddleware])
   .handler(async ({ context }): Promise<{ balanceCents: number }> => {
@@ -36,59 +40,6 @@ export const getWallet = createServerFn({ method: "GET" })
     await ensureWallet(sql, context.userId);
     const rows = await sql<{ balance_cents: number }>`select balance_cents from wallets where user_id = ${context.userId}`;
     return { balanceCents: n(rows[0]?.balance_cents) };
-  });
-
-export const addBalance = createServerFn({ method: "POST" })
-  .validator((input: unknown) => {
-    const cents = typeof input === "number" ? input : Number(input);
-    if (![1000, 2500, 5000].includes(cents)) throw new Error("Pick $10, $25, or $50.");
-    return cents;
-  })
-  .middleware([authMiddleware])
-  .handler(async ({ context, data: cents }): Promise<{ ok: true; balanceCents: number } | ApiFail> => {
-    const sql = await getSql();
-    await ensureWallet(sql, context.userId);
-    const rows = await sql<{ balance_cents: number }>`
-      update wallets set balance_cents = balance_cents + ${cents}
-      where user_id = ${context.userId}
-      returning balance_cents
-    `;
-    await sql`
-      insert into wallet_entries (id, user_id, amount_cents, kind, note)
-      values (${crypto.randomUUID()}, ${context.userId}, ${cents}, 'deposit', 'Added in the app')
-    `;
-    return { ok: true, balanceCents: n(rows[0]?.balance_cents) };
-  });
-
-export const payPro = createServerFn({ method: "POST" })
-  .validator((input: unknown) => (input === "year" ? "year" : "month"))
-  .middleware([authMiddleware])
-  .handler(async ({ context, data: interval }): Promise<{ ok: true; balanceCents: number } | ApiFail> => {
-    const cents = interval === "year" ? YEARLY_CENTS : MONTHLY_CENTS;
-    const sql = await getSql();
-    if (await grantCreator(sql, context.userId)) {
-      await ensureWallet(sql, context.userId);
-      const held = await sql<{ balance_cents: number }>`select balance_cents from wallets where user_id = ${context.userId}`;
-      return { ok: true, balanceCents: n(held[0]?.balance_cents) };
-    }
-    await ensureWallet(sql, context.userId);
-    const rows = await sql<{ balance_cents: number }>`
-      update wallets set balance_cents = balance_cents - ${cents}
-      where user_id = ${context.userId} and balance_cents >= ${cents}
-      returning balance_cents
-    `;
-    if (!rows[0]) return fail("Not enough balance. Add funds in the app first.");
-    await sql`
-      insert into vault_profiles (user_id, plan, billing)
-      values (${context.userId}, 'pro', 'app')
-      on conflict (user_id) do update set plan = 'pro', billing = 'app'
-    `;
-    await sql`
-      insert into wallet_entries (id, user_id, amount_cents, kind, note)
-      values (${crypto.randomUUID()}, ${context.userId}, ${-cents}, 'pro', ${interval === "year" ? "Pro year" : "Pro month"})
-    `;
-    await creditProfit(sql, cents, interval === "year" ? "pro_year" : "pro_month", context.userId);
-    return { ok: true, balanceCents: n(rows[0].balance_cents) };
   });
 
 export const payHouseCut = createServerFn({ method: "POST" })
@@ -130,30 +81,41 @@ export const payHouseCut = createServerFn({ method: "POST" })
 
 export const getProfit = createServerFn({ method: "GET" })
   .middleware([authMiddleware])
-  .handler(async (): Promise<{ heldCents: number; paidCents: number; payout: string }> => {
+  .handler(async ({ context }): Promise<
+    | {
+        ok: true;
+        heldCents: number;
+        paidCents: number;
+        pendingFeeCents: number;
+        subscriptionCents: number;
+        payout: string;
+      }
+    | ApiFail
+  > => {
     const sql = await getSql();
-    const rows = await sql<{ status: string; amount_cents: number }>`
-      select status, amount_cents from house_profit
-    `;
-    let heldCents = 0;
-    let paidCents = 0;
-    for (const row of rows) {
-      if (row.status === "paid_out") paidCents += n(row.amount_cents);
-      else heldCents += n(row.amount_cents);
-    }
-    return { heldCents, paidCents, payout: cashAppLabel() };
+    if (!(await isHouseOwner(sql, context.userId))) return fail("Only the verified Creator can see platform revenue.");
+    const books = await readCreatorBooks(sql);
+    return {
+      ok: true,
+      heldCents: books.withdrawableFeeCents,
+      paidCents: books.recordedFeeCents,
+      pendingFeeCents: books.pendingFeeCents,
+      subscriptionCents: books.subscriptionCents,
+      payout: housePayoutLabel(),
+    };
   });
 
 export const payoutProfit = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .handler(async ({ context }): Promise<{ ok: true; amountCents: number; payout: string } | ApiFail> => {
     const sql = await getSql();
-    const house = await sql<{ owner_id: string }>`select owner_id from house_desk where id = 'house'`;
-    if (house[0] && house[0].owner_id !== context.userId) return fail("Only the house can pay out profit.");
+    if (!(await isHouseOwner(sql, context.userId))) return fail("Only the verified Creator can record a platform payout.");
     const rows = await sql<{ amount_cents: number }>`
-      update house_profit set status = 'paid_out' where status = 'held' returning amount_cents
+      update house_profit set status = 'paid_out'
+      where status = 'held' and kind in ('return_fee', 'ship_fee', 'sale_fee')
+      returning amount_cents
     `;
     const amountCents = rows.reduce((sum, row) => sum + n(row.amount_cents), 0);
-    if (amountCents < 1) return fail("No profit is waiting.");
-    return { ok: true, amountCents, payout: cashAppLabel() };
+    if (amountCents < 1) return fail("No withdrawable platform fee is waiting.");
+    return { ok: true, amountCents, payout: housePayoutLabel() };
   });

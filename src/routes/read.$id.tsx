@@ -4,7 +4,7 @@ import { ResultView } from "@/components/result-view";
 import { HouseAd, Shell } from "@/components/shell";
 import { RedirectToSignIn } from "@/lib/auth/gates";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
-import { getScan, saveScan } from "@/lib/rawvault/api";
+import { confirmCatalog, getScan, saveScan } from "@/lib/rawvault/api";
 import { errText } from "@/lib/rawvault/format";
 import type { PlanInfo, ScanView } from "@/lib/rawvault/types";
 import { useClientReady } from "@/lib/rawvault/use-ready";
@@ -23,6 +23,7 @@ function ReadPage() {
   const [error, setError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [confirming, setConfirming] = useState(false);
 
   useEffect(() => {
     if (!user) return;
@@ -74,10 +75,10 @@ function ReadPage() {
           saving={saving}
           saveError={saveError}
           saved={scan.inVault}
-          onSave={(purchase) => {
+          onSave={(purchase, condition) => {
             setSaving(true);
             setSaveError(null);
-            saveScan({ data: { scanId: scan.id, purchase } })
+            saveScan({ data: { scanId: scan.id, purchase, condition } })
               .then(async (res) => {
                 if (!res.ok) {
                   setSaveError(res.error);
@@ -89,6 +90,26 @@ function ReadPage() {
               .catch((e) => {
                 setSaveError(errText(e));
                 setSaving(false);
+              });
+          }}
+          confirming={confirming}
+          onConfirm={(candidate) => {
+            setConfirming(true);
+            setError(null);
+            confirmCatalog({ data: { scanId: scan.id, source: candidate.source, catalogId: candidate.id } })
+              .then(async (res) => {
+                if (!res.ok) {
+                  setError(res.error);
+                  setConfirming(false);
+                  return;
+                }
+                const next = await getScan({ data: id });
+                if (next.ok) setScan(next.scan);
+                setConfirming(false);
+              })
+              .catch((e) => {
+                setError(errText(e));
+                setConfirming(false);
               });
           }}
         />

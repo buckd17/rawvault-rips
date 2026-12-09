@@ -213,7 +213,7 @@
   background-size: 280px 280px;
 }
 
-.ice-app > * {
+.ice-app > :not(.sr-only) {
   position: relative;
   z-index: 1;
 }

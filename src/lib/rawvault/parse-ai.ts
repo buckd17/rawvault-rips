@@ -1,6 +1,7 @@
 import { HISTORY_LABELS } from "@/lib/rawvault/comps-book";
 import { clip } from "@/lib/rawvault/format";
 import type { MarketView, Subgrade } from "@/lib/rawvault/types";
+import { looksLikeSlab } from "@/lib/rawvault/value-math";
 
 export type AiRead = {
   identified: boolean;
@@ -23,6 +24,7 @@ export type AiRead = {
   defectNotes: string[];
   summary: string;
   market: MarketView | null;
+  slab: boolean;
 };
 
 const SUB_KEYS = [
@@ -170,6 +172,7 @@ export function parseAi(raw: unknown): AiRead {
     defectNotes: defects,
     summary: clip(root.summary, 500) || (identified ? "" : "This does not look like a readable card."),
     market,
+    slab: root.slab === true || looksLikeSlab(`${clip(root.summary, 500)} ${clip(root.variant, 80)} ${clip(root.parallel, 80)}`),
   };
 }
 
@@ -187,6 +190,7 @@ Return ONLY a JSON object with this shape:
   "variant": string,
   "rookie": boolean,
   "confidence": number,
+  "slab": boolean,
   "summary": string,
   "market": {
     "rawMedian": number,
@@ -199,9 +203,10 @@ Return ONLY a JSON object with this shape:
 }
 Rules:
 - If it is not a trading card, identified=false and explain in summary. Leave market numbers at 0.
+- slab is true only when the photo shows a grading holder (a plastic slab). RawVault is for raw cards.
 - Do not grade the card. Do not return PSA, BGS, or CGC scores or probabilities.
 - Name the exact parallel you see. If unsure, say so in variant and lower confidence.
-- Market numbers are conservative USD estimates for THAT parallel as a raw card, not a live auction tape.
+- Market numbers are an optional unsourced guess in USD for that raw card. Use 0 when you are not sure. They are not the displayed price.
 - Do not invent sale IDs, dates, or specific completed listings.
 - history is 8 raw-median USD points, oldest first, or an empty array if you will not guess a path.
 - Read the back photo for the set number and copyright year when it is present.`;

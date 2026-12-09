@@ -11,13 +11,17 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as AlertsRouteImport } from './routes/alerts'
+import { Route as EarningsRouteImport } from './routes/earnings'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as PacksRouteImport } from './routes/packs'
 import { Route as PricingRouteImport } from './routes/pricing'
+import { Route as PrivacyRouteImport } from './routes/privacy'
 import { Route as SampleRouteImport } from './routes/sample'
 import { Route as ScanRouteImport } from './routes/scan'
+import { Route as ShipmentsRouteImport } from './routes/shipments'
 import { Route as VaultRouteImport } from './routes/vault'
 import { Route as ApiStripeRouteImport } from './routes/api/stripe'
+import { Route as ApiWhopRouteImport } from './routes/api/whop'
 import { Route as HoldingIdRouteImport } from './routes/holding.$id'
 import { Route as OrdersIdRouteImport } from './routes/orders.$id'
 import { Route as PacksIndexRouteImport } from './routes/packs.index'
@@ -36,6 +40,11 @@ const AlertsRoute = AlertsRouteImport.update({
   path: '/alerts',
   getParentRoute: () => rootRouteImport,
 } as any)
+const EarningsRoute = EarningsRouteImport.update({
+  id: '/earnings',
+  path: '/earnings',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const LoginRoute = LoginRouteImport.update({
   id: '/login',
   path: '/login',
@@ -51,6 +60,11 @@ const PricingRoute = PricingRouteImport.update({
   path: '/pricing',
   getParentRoute: () => rootRouteImport,
 } as any)
+const PrivacyRoute = PrivacyRouteImport.update({
+  id: '/privacy',
+  path: '/privacy',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const SampleRoute = SampleRouteImport.update({
   id: '/sample',
   path: '/sample',
@@ -61,6 +75,11 @@ const ScanRoute = ScanRouteImport.update({
   path: '/scan',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ShipmentsRoute = ShipmentsRouteImport.update({
+  id: '/shipments',
+  path: '/shipments',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const VaultRoute = VaultRouteImport.update({
   id: '/vault',
   path: '/vault',
@@ -69,6 +88,11 @@ const VaultRoute = VaultRouteImport.update({
 const ApiStripeRoute = ApiStripeRouteImport.update({
   id: '/api/stripe',
   path: '/api/stripe',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiWhopRoute = ApiWhopRouteImport.update({
+  id: '/api/whop',
+  path: '/api/whop',
   getParentRoute: () => rootRouteImport,
 } as any)
 const HoldingIdRoute = HoldingIdRouteImport.update({
@@ -110,13 +134,17 @@ const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/alerts': typeof AlertsRoute
+  '/earnings': typeof EarningsRoute
   '/login': typeof LoginRoute
   '/packs': typeof PacksRouteWithChildren
   '/pricing': typeof PricingRoute
+  '/privacy': typeof PrivacyRoute
   '/sample': typeof SampleRoute
   '/scan': typeof ScanRoute
+  '/shipments': typeof ShipmentsRoute
   '/vault': typeof VaultRoute
   '/api/stripe': typeof ApiStripeRoute
+  '/api/whop': typeof ApiWhopRoute
   '/holding/$id': typeof HoldingIdRoute
   '/orders/$id': typeof OrdersIdRoute
   '/packs/$id': typeof PacksIdRoute
@@ -128,12 +156,16 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/alerts': typeof AlertsRoute
+  '/earnings': typeof EarningsRoute
   '/login': typeof LoginRoute
   '/pricing': typeof PricingRoute
+  '/privacy': typeof PrivacyRoute
   '/sample': typeof SampleRoute
   '/scan': typeof ScanRoute
+  '/shipments': typeof ShipmentsRoute
   '/vault': typeof VaultRoute
   '/api/stripe': typeof ApiStripeRoute
+  '/api/whop': typeof ApiWhopRoute
   '/holding/$id': typeof HoldingIdRoute
   '/orders/$id': typeof OrdersIdRoute
   '/packs/$id': typeof PacksIdRoute
@@ -146,13 +178,17 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/alerts': typeof AlertsRoute
+  '/earnings': typeof EarningsRoute
   '/login': typeof LoginRoute
   '/packs': typeof PacksRouteWithChildren
   '/pricing': typeof PricingRoute
+  '/privacy': typeof PrivacyRoute
   '/sample': typeof SampleRoute
   '/scan': typeof ScanRoute
+  '/shipments': typeof ShipmentsRoute
   '/vault': typeof VaultRoute
   '/api/stripe': typeof ApiStripeRoute
+  '/api/whop': typeof ApiWhopRoute
   '/holding/$id': typeof HoldingIdRoute
   '/orders/$id': typeof OrdersIdRoute
   '/packs/$id': typeof PacksIdRoute
@@ -166,13 +202,17 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/alerts'
+    | '/earnings'
     | '/login'
     | '/packs'
     | '/pricing'
+    | '/privacy'
     | '/sample'
     | '/scan'
+    | '/shipments'
     | '/vault'
     | '/api/stripe'
+    | '/api/whop'
     | '/holding/$id'
     | '/orders/$id'
     | '/packs/$id'
@@ -184,12 +224,16 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/alerts'
+    | '/earnings'
     | '/login'
     | '/pricing'
+    | '/privacy'
     | '/sample'
     | '/scan'
+    | '/shipments'
     | '/vault'
     | '/api/stripe'
+    | '/api/whop'
     | '/holding/$id'
     | '/orders/$id'
     | '/packs/$id'
@@ -201,13 +245,17 @@ export interface FileRouteTypes {
     | '__root__'
     | '/'
     | '/alerts'
+    | '/earnings'
     | '/login'
     | '/packs'
     | '/pricing'
+    | '/privacy'
     | '/sample'
     | '/scan'
+    | '/shipments'
     | '/vault'
     | '/api/stripe'
+    | '/api/whop'
     | '/holding/$id'
     | '/orders/$id'
     | '/packs/$id'
@@ -220,13 +268,17 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   AlertsRoute: typeof AlertsRoute
+  EarningsRoute: typeof EarningsRoute
   LoginRoute: typeof LoginRoute
   PacksRoute: typeof PacksRouteWithChildren
   PricingRoute: typeof PricingRoute
+  PrivacyRoute: typeof PrivacyRoute
   SampleRoute: typeof SampleRoute
   ScanRoute: typeof ScanRoute
+  ShipmentsRoute: typeof ShipmentsRoute
   VaultRoute: typeof VaultRoute
   ApiStripeRoute: typeof ApiStripeRoute
+  ApiWhopRoute: typeof ApiWhopRoute
   HoldingIdRoute: typeof HoldingIdRoute
   OrdersIdRoute: typeof OrdersIdRoute
   ReadIdRoute: typeof ReadIdRoute
@@ -247,6 +299,13 @@ declare module '@tanstack/react-router' {
       path: '/alerts'
       fullPath: '/alerts'
       preLoaderRoute: typeof AlertsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/earnings': {
+      id: '/earnings'
+      path: '/earnings'
+      fullPath: '/earnings'
+      preLoaderRoute: typeof EarningsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/login': {
@@ -270,6 +329,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof PricingRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/privacy': {
+      id: '/privacy'
+      path: '/privacy'
+      fullPath: '/privacy'
+      preLoaderRoute: typeof PrivacyRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/sample': {
       id: '/sample'
       path: '/sample'
@@ -284,6 +350,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ScanRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/shipments': {
+      id: '/shipments'
+      path: '/shipments'
+      fullPath: '/shipments'
+      preLoaderRoute: typeof ShipmentsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/vault': {
       id: '/vault'
       path: '/vault'
@@ -296,6 +369,13 @@ declare module '@tanstack/react-router' {
       path: '/api/stripe'
       fullPath: '/api/stripe'
       preLoaderRoute: typeof ApiStripeRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/whop': {
+      id: '/api/whop'
+      path: '/api/whop'
+      fullPath: '/api/whop'
+      preLoaderRoute: typeof ApiWhopRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/holding/$id': {
@@ -367,13 +447,17 @@ const PacksRouteWithChildren = PacksRoute._addFileChildren(PacksRouteChildren)
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   AlertsRoute: AlertsRoute,
+  EarningsRoute: EarningsRoute,
   LoginRoute: LoginRoute,
   PacksRoute: PacksRouteWithChildren,
   PricingRoute: PricingRoute,
+  PrivacyRoute: PrivacyRoute,
   SampleRoute: SampleRoute,
   ScanRoute: ScanRoute,
+  ShipmentsRoute: ShipmentsRoute,
   VaultRoute: VaultRoute,
   ApiStripeRoute: ApiStripeRoute,
+  ApiWhopRoute: ApiWhopRoute,
   HoldingIdRoute: HoldingIdRoute,
   OrdersIdRoute: OrdersIdRoute,
   ReadIdRoute: ReadIdRoute,

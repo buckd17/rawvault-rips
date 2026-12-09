@@ -1,10 +1,29 @@
 import { createServerFn } from "@tanstack/react-start";
 import { getSql, type Sql } from "@/lib/db";
 import { authMiddleware } from "@/lib/auth/middleware";
-import { cashAppLabel } from "@/lib/rawvault/cashapp";
-import { refundPackCharge, releasePackFunds } from "@/lib/rawvault/connect";
+import { releasePackFunds } from "@/lib/rawvault/connect";
+import { creditWallet, releaseEarning, restoreWallet, spendWallet, voidPendingEarning } from "@/lib/rawvault/balances";
+import { recomputePlan } from "@/lib/rawvault/entitlements";
+import {
+  PACK_CHOICE_DAYS,
+  PACK_MAX_CARDS,
+  PACK_MIN_VALUE_RATIO,
+  returnCreditSplit,
+  lockBadge,
+  lockConflict,
+  redactPackForBuyer,
+  packOfferBlock,
+  packSizeError,
+  packValueCheck,
+  packValueFloor,
+  shipPayout,
+  sourcedCardCents,
+  type PackOffer,
+} from "@/lib/rawvault/deal-math";
 import { clip, dollarsToCents, money } from "@/lib/rawvault/format";
-import { grantCreator } from "@/lib/rawvault/creator";
+import { grantCreator, isVerifiedCreator } from "@/lib/rawvault/creator";
+import { recordReturnFee, releasePlatformFee, settleShipFee, voidPlatformFee } from "@/lib/rawvault/platform-revenue";
+import { housePayoutLabel } from "@/lib/rawvault/payout-note";
 import { packCap } from "@/lib/rawvault/limits";
 import type { ApiFail } from "@/lib/rawvault/types";
 
@@ -19,6 +38,8 @@ export type SealCard = {
   cardNumber: string;
   parallel: string;
   valueCents: number;
+  sourcedCents: number;
+  topCents: number;
   image: string | null;
 };
 
@@ -73,6 +94,7 @@ export type PackDetail = {
   role: "maker" | "buyer" | "visitor";
   orderId: string | null;
   bookCents: number | null;
+  floorCents: number;
   cards: PackCard[] | null;
 };
 
@@ -88,6 +110,7 @@ export type FloorPack = {
   base: number;
   status: string;
   orderStatus: string | null;
+  floorCents: number;
 };
 
 export type FloorDeal = {
@@ -140,7 +163,11 @@ const LABELS: Record<string, string> = {
   ripped: "Ripped",
   shipped: "Shipped",
   received: "Received",
-  sellback: "Sold back",
+  sellback: "Cashed out",
+  cashout: "Cashed out",
+  ship: "Shipping",
+  disputed: "Disputed",
+  refunded: "Refunded",
   cancelled: "Cancelled",
 };
 
@@ -186,9 +213,8 @@ function imageOf(v: unknown) {
 }
 
 function sellSplit(priceCents: number) {
-  const houseCents = Math.round(priceCents * 0.2);
-  const refundCents = Math.max(0, priceCents - houseCents);
-  return { houseCents, refundCents };
+  const split = returnCreditSplit(priceCents);
+  return { houseCents: split.platformCents, refundCents: split.creditCents, sellerCents: split.sellerCents };
 }
 
 function shuffle<T>(items: T[]) {
@@ -204,14 +230,14 @@ function shuffle<T>(items: T[]) {
 
 async function planOf(sql: Sql, userId: string) {
   await grantCreator(sql, userId);
-  const rows = await sql<{ plan: string }>`select plan from vault_profiles where user_id = ${userId}`;
-  return rows[0]?.plan === "creator" ? "creator" : rows[0]?.plan === "pro" ? "pro" : "free";
+  const flags = await recomputePlan(sql, userId);
+  return flags.plan === "creator" ? "creator" : flags.plan === "pro" ? "pro" : "free";
 }
 
 async function houseNote(sql: Sql) {
   const rows = await sql<{ payout_note: string }>`select payout_note from house_desk where id = 'house'`;
   const note = rows[0]?.payout_note?.trim();
-  return note || cashAppLabel();
+  return note || housePayoutLabel();
 }
 
 type CardRow = {
@@ -257,11 +283,14 @@ export const getSealSheet = createServerFn({ method: "GET" })
     const open = await sql<{ n: number }>`
       select count(*)::int as n from packs where maker_id = ${context.userId} and status = 'open'
     `;
-    const cards = await sql<CardRow & { active_cents: number }>`
-      select v.id, v.title, v.player, v.year, v.set_name, v.card_number, v.parallel, v.image, v.active_cents
+    const cards = await sql<CardRow & { active_cents: number; raw_cents: number; market_source: string | null; market: unknown }>`
+      select v.id, v.title, v.player, v.year, v.set_name, v.card_number, v.parallel, v.image,
+             v.active_cents, v.raw_cents, v.market_source, v.market
       from vault_cards v
       where v.user_id = ${context.userId}
-        and v.scan_id is not null
+        and not exists (
+          select 1 from card_locks l where l.vault_card_id = v.id
+        )
         and not exists (
           select 1 from pack_cards c
           join packs p on p.id = c.pack_id
@@ -276,17 +305,25 @@ export const getSealSheet = createServerFn({ method: "GET" })
       openCount: n(open[0]?.n),
       makerName: profile[0]?.maker_name ?? "",
       shipFrom: profile[0]?.ship_from ?? "",
-      cards: cards.map((card) => ({
-        id: card.id,
-        title: card.title,
-        player: text(card.player),
-        year: text(card.year),
-        setName: text(card.set_name),
-        cardNumber: text(card.card_number),
-        parallel: text(card.parallel),
-        valueCents: n(card.active_cents),
-        image: imageOf(card.image),
-      })),
+      cards: cards.map((card) => {
+        const sourced = sourcedCardCents(card.market_source, card.raw_cents);
+        const market = asRecord(card.market);
+        const top = Number(market.high);
+        const topCents = card.market_source === "sourced" && Number.isFinite(top) && top > 0 ? Math.round(top) : sourced;
+        return {
+          id: card.id,
+          title: card.title,
+          player: text(card.player),
+          year: text(card.year),
+          setName: text(card.set_name),
+          cardNumber: text(card.card_number),
+          parallel: text(card.parallel),
+          valueCents: sourced,
+          sourcedCents: sourced,
+          topCents,
+          image: imageOf(card.image),
+        };
+      }),
     };
   });
 
@@ -298,8 +335,42 @@ type SealInput = {
   shipFrom: string;
   shipNote: string;
   payNote: string;
-  cards: { vaultCardId: string; tier: Tier; windowed: boolean }[];
+  cards: { vaultCardId: string; tier: Tier; windowed: boolean; listed: string }[];
 };
+
+function asRecord(v: unknown): Record<string, unknown> {
+  if (typeof v === "string") {
+    try {
+      return JSON.parse(v) as Record<string, unknown>;
+    } catch {
+      return {};
+    }
+  }
+  return v && typeof v === "object" ? (v as Record<string, unknown>) : {};
+}
+
+function offerFor(
+  card: { market_source: string | null; raw_cents: number; market: unknown; identity: unknown },
+  listedCents: number,
+): PackOffer {
+  const market = asRecord(card.market);
+  const identity = asRecord(card.identity);
+  const catalog = asRecord(identity.catalog);
+  const confidence =
+    catalog.confidence === "high" || catalog.confidence === "medium" || catalog.confidence === "low"
+      ? catalog.confidence
+      : null;
+  const sold = card.market_source === "sourced" && Number(market.compCount) > 0;
+  const top = Number(market.high);
+  const verifiedTop = sold && Number.isFinite(top) && top > 0 ? Math.round(top) : sourcedCardCents(card.market_source, card.raw_cents);
+  return {
+    confirmed: identity.confirmed === true,
+    confidence,
+    soldCount: sold ? Math.max(1, Number(market.compCount) || 1) : 0,
+    topSoldCents: sold ? verifiedTop : 0,
+    listedCents,
+  };
+}
 
 function parseSeal(input: unknown): SealInput {
   const row = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
@@ -312,12 +383,13 @@ function parseSeal(input: unknown): SealInput {
     shipFrom: line(row.shipFrom, 60),
     shipNote: line(row.shipNote, 160),
     payNote: line(row.payNote, 240),
-    cards: cards.slice(0, 12).map((item) => {
+    cards: cards.slice(0, PACK_MAX_CARDS).map((item) => {
       const card = item && typeof item === "object" ? (item as Record<string, unknown>) : {};
       return {
         vaultCardId: line(card.vaultCardId, 80),
         tier: asTier(card.tier),
         windowed: card.windowed === true,
+        listed: line(card.listed, 16),
       };
     }),
   };
@@ -331,8 +403,8 @@ export const createPack = createServerFn({ method: "POST" })
     if (data.makerName.length < 2) return fail("Put a name on the pack.");
     if (data.shipFrom.length < 2) return fail("Say the city you ship from.");
     if (data.shipNote.length < 4) return fail("Say how you ship. You buy the label.");
-    if (data.payNote.length < 8) return fail("Tell buyers how to pay you. You handle the money, not RawVault.");
-    if (data.cards.length < 1) return fail("Pick at least one scanned card.");
+    const sizeError = packSizeError(data.cards.length);
+    if (sizeError) return fail(sizeError);
     const price = dollarsToCents(data.price);
     if (price == null || price < 100) return fail("Set a price of at least $1.");
     const ids = data.cards.map((card) => card.vaultCardId);
@@ -343,20 +415,31 @@ export const createPack = createServerFn({ method: "POST" })
       select count(*)::int as n from packs where maker_id = ${context.userId} and status = 'open'
     `;
     if (n(open[0]?.n) >= packCap(plan)) return fail("The floor is full for this plan.");
-    const owned = await sql<CardRow & { active_cents: number; scan_id: string | null; user_id: string }>`
-      select id, user_id, scan_id, title, player, year, set_name, card_number, parallel, category, sport, image, active_cents
+    const owned = await sql<CardRow & { active_cents: number; raw_cents: number; market_source: string | null; market: unknown; identity: unknown; scan_id: string | null; user_id: string }>`
+      select id, user_id, scan_id, title, player, year, set_name, card_number, parallel, category, sport, image,
+             active_cents, raw_cents, market_source, market, identity
       from vault_cards
       where user_id = ${context.userId} and id = any(${ids})
     `;
     if (owned.length !== ids.length) return fail("Every card has to be in your vault.");
-    if (owned.some((card) => !card.scan_id)) return fail("Packs are built from scanned cards only.");
-    const locked = await sql<{ id: string }>`
-      select c.vault_card_id as id from pack_cards c
-      join packs p on p.id = c.pack_id
-      where c.vault_card_id = any(${ids}) and p.status in ('open', 'held', 'paid')
-      limit 1
+    const locks = await sql<{ vault_card_id: string; reason: string }>`
+      select vault_card_id, reason from card_locks where vault_card_id = any(${ids})
     `;
-    if (locked[0]) return fail("One of those cards is already sealed in a live pack.");
+    if (locks[0]) return fail(lockConflict({ reason: locks[0].reason }) ?? "One of those cards is locked.");
+    const connect = await sql<{ charges_enabled: boolean }>`
+      select charges_enabled from stripe_accounts where user_id = ${context.userId}
+    `;
+    if (!flag(connect[0]?.charges_enabled)) return fail("Connect Stripe before you list a pack. Buyers pay in the app.");
+    const facts = data.cards.map((pick) => {
+      const card = byId.get(pick.vaultCardId);
+      const listed = dollarsToCents(pick.listed);
+      if (!card || listed == null) {
+        return { confirmed: false, confidence: null, soldCount: 0, topSoldCents: 0, listedCents: 0 };
+      }
+      return offerFor(card, listed);
+    });
+    const blocked = packOfferBlock(facts, price);
+    if (blocked) return fail(blocked);
     const byId = new Map(owned.map((card) => [card.id, card]));
     const packId = crypto.randomUUID();
     let windows = 0;
@@ -386,11 +469,43 @@ export const createPack = createServerFn({ method: "POST" })
           ${crypto.randomUUID()}, ${packId}, ${card.scan_id}, ${card.id}, ${card.title}, ${text(card.player)},
           ${text(card.year)}, ${text(card.set_name)}, ${text(card.card_number)}, ${text(card.parallel)},
           ${text((card as { category?: string }).category)}, ${text((card as { sport?: string }).sport)},
-          ${pick.tier}, ${n(card.active_cents)}, ${windowed}, ${i}
+          ${pick.tier}, ${dollarsToCents(pick.listed) ?? 0}, ${windowed}, ${i}
         )
+      `;
+      await sql`
+        insert into card_locks (vault_card_id, user_id, reason, ref_id, label)
+        values (${card.id}, ${context.userId}, 'pack', ${packId}, ${lockBadge("pack", data.title)})
       `;
     }
     return { ok: true, id: packId };
+  });
+
+export const updatePackPrice = createServerFn({ method: "POST" })
+  .validator((input: unknown) => {
+    const row = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
+    return { id: line(row.id, 80), price: line(row.price, 16) };
+  })
+  .middleware([authMiddleware])
+  .handler(async ({ context, data }): Promise<{ ok: true; floorCents: number } | ApiFail> => {
+    const price = dollarsToCents(data.price);
+    if (price == null || price < 100) return fail("Set a price of at least $1.");
+    const sql = await getSql();
+    const packs = await sql<{ id: string }>`
+      select id from packs where id = ${data.id} and maker_id = ${context.userId} and status = 'open'
+    `;
+    if (!packs[0]) return fail("Only an open pack you listed can change price.");
+    const cards = await sql<{ listed: number }>`
+      select coalesce(sum(value_cents), 0)::int as listed from pack_cards where pack_id = ${data.id}
+    `;
+    const listed = n(cards[0]?.listed);
+    const value = packValueCheck(listed, price);
+    if (!value.ok) {
+      return fail(
+        `Listed values ${money(listed)} are ${value.percent}% of the pack price. You need at least ${Math.round(PACK_MIN_VALUE_RATIO * 100)}% (${money(value.floorCents)}).`,
+      );
+    }
+    await sql`update packs set price_cents = ${price} where id = ${data.id} and maker_id = ${context.userId} and status = 'open'`;
+    return { ok: true, floorCents: listed };
   });
 
 function counts(rows: { tier: string }[]) {
@@ -444,9 +559,13 @@ export const getFloor = createServerFn({ method: "GET" })
       where (o.buyer_id = ${context.userId} or o.seller_id = ${context.userId}) and o.status <> 'cancelled'
       order by o.created_at desc limit 40
     `;
-    async function shape(row: (typeof floorRows)[number], orderStatus: string | null): Promise<FloorPack> {
-      const cards = await sql<{ tier: string }>`select tier from pack_cards where pack_id = ${row.id}`;
-      const mix = counts(cards);
+    async function shape(row: (typeof floorRows)[number], orderStatus: string | null, reveal: boolean): Promise<FloorPack> {
+      const counted = await sql<{ n: number; listed: number }>`
+        select count(*)::int as n, coalesce(sum(value_cents), 0)::int as listed from pack_cards where pack_id = ${row.id}
+      `;
+      const mix = reveal
+        ? counts(await sql<{ tier: string }>`select tier from pack_cards where pack_id = ${row.id}`)
+        : { chase: 0, insert: 0, base: 0 };
       return {
         id: row.id,
         title: row.title,
@@ -455,7 +574,8 @@ export const getFloor = createServerFn({ method: "GET" })
         priceCents: n(row.price_cents),
         status: row.status,
         orderStatus,
-        cardCount: cards.length,
+        cardCount: n(counted[0]?.n),
+        floorCents: n(counted[0]?.listed),
         ...mix,
       };
     }
@@ -466,8 +586,8 @@ export const getFloor = createServerFn({ method: "GET" })
     `;
     for (const row of live) orderByPack.set(row.pack_id, row.status);
     return {
-      floor: await Promise.all(floorRows.map((row) => shape(row, null))),
-      listings: await Promise.all(mine.map((row) => shape(row, orderByPack.get(row.id) ?? null))),
+      floor: await Promise.all(floorRows.map((row) => shape(row, null, false))),
+      listings: await Promise.all(mine.map((row) => shape(row, orderByPack.get(row.id) ?? null, true))),
       deals: deals.map((deal) => ({
         id: deal.id,
         title: deal.title,
@@ -515,35 +635,32 @@ export const getPack = createServerFn({ method: "POST" })
     const buyer = order[0]?.buyer_id === context.userId;
     const windowRow = cards.find((card) => card.windowed) ?? null;
     const mix = counts(cards);
-    return {
-      ok: true,
-      pack: {
-        id: pack.id,
-        title: pack.title,
-        blurb: pack.blurb,
-        priceCents: n(pack.price_cents),
-        makerName: pack.maker_name,
-        shipFrom: pack.ship_from,
-        shipNote: pack.ship_note,
-        payNote: pack.pay_note,
-        status: pack.status,
-        cardCount: cards.length,
-        ...mix,
-        window: windowRow ? toRip(windowRow) : null,
-        role: maker ? "maker" : buyer ? "buyer" : "visitor",
-        orderId: order[0]?.id ?? null,
-        bookCents: maker ? cards.reduce((sum, card) => sum + n(card.value_cents), 0) : null,
-        cards: maker
-          ? cards.map((card) => ({
-              id: card.id,
-              title: card.title,
-              tier: asTier(card.tier),
-              windowed: flag(card.windowed),
-              valueCents: n(card.value_cents),
-            }))
-          : null,
-      },
+    const full = {
+      id: pack.id,
+      title: pack.title,
+      blurb: pack.blurb,
+      priceCents: n(pack.price_cents),
+      makerName: pack.maker_name,
+      shipFrom: pack.ship_from,
+      shipNote: pack.ship_note,
+      payNote: pack.pay_note,
+      status: pack.status,
+      cardCount: cards.length,
+      ...mix,
+      window: windowRow ? toRip(windowRow) : null,
+      role: maker ? ("maker" as const) : buyer ? ("buyer" as const) : ("visitor" as const),
+      orderId: order[0]?.id ?? null,
+      bookCents: cards.reduce((sum, card) => sum + n(card.value_cents), 0),
+      floorCents: cards.reduce((sum, card) => sum + n(card.value_cents), 0),
+      cards: cards.map((card) => ({
+        id: card.id,
+        title: card.title,
+        tier: asTier(card.tier),
+        windowed: flag(card.windowed),
+        valueCents: n(card.value_cents),
+      })),
     };
+    return { ok: true, pack: maker ? full : redactPackForBuyer(full) };
   });
 
 export const pullPack = createServerFn({ method: "POST" })
@@ -557,6 +674,7 @@ export const pullPack = createServerFn({ method: "POST" })
       returning id
     `;
     if (!rows[0]) return fail("Only an open pack you listed can be pulled.");
+    await sql`delete from card_locks where ref_id = ${id} and reason = 'pack'`;
     return { ok: true };
   });
 
@@ -699,15 +817,7 @@ export const markPaid = createServerFn({ method: "POST" })
   .validator(requireId)
   .middleware([authMiddleware])
   .handler(async ({ context, data: id }): Promise<{ ok: true } | ApiFail> => {
-    const sql = await getSql();
-    const rows = await sql<{ pack_id: string }>`
-      update pack_orders set status = 'paid'
-      where id = ${id} and seller_id = ${context.userId} and status = 'committed'
-      returning pack_id
-    `;
-    if (!rows[0]) return fail("Only the seller can mark a committed deal paid.");
-    await sql`update packs set status = 'paid' where id = ${rows[0].pack_id}`;
-    return { ok: true };
+    return fail("Stripe confirms payment. A seller cannot mark a deal paid.");
   });
 
 export const cancelDeal = createServerFn({ method: "POST" })
@@ -721,6 +831,13 @@ export const cancelDeal = createServerFn({ method: "POST" })
       returning pack_id
     `;
     if (!rows[0]) return fail("This deal can only be cancelled before it is marked paid.");
+    const held = await sql<{ wallet_cents: number; buyer_id: string }>`
+      select wallet_cents, buyer_id from pack_orders where id = ${id}
+    `;
+    if (held[0] && Number(held[0].wallet_cents) > 0) {
+      await restoreWallet(sql, held[0].buyer_id, Number(held[0].wallet_cents), id);
+      await sql`update pack_orders set wallet_cents = 0 where id = ${id}`;
+    }
     await sql`update packs set status = 'open' where id = ${rows[0].pack_id} and status = 'held'`;
     return { ok: true };
   });
@@ -762,15 +879,14 @@ export const ripDeal = createServerFn({ method: "POST" })
           ${asTier(slot.tier)}, ${n(slot.value_cents)}, ${i}
         )
       `;
-      const note = `Pulled from “${loaded.row.title}”.`;
       await sql`
         update vault_cards
-        set user_id = ${context.userId}, scan_id = null, purchase_cents = null, notes = ${note}, updated_at = now()
+        set user_id = ${context.userId}, custody_user_id = ${loaded.row.seller_id}, updated_at = now()
         where id = ${slot.vault_card_id}
       `;
       cards.push(toRip({ ...slot, id: ripId }));
     }
-    await sql`update pack_orders set status = 'ripped' where id = ${id} and buyer_id = ${context.userId}`;
+    await sql`update pack_orders set status = 'ripped', choice_deadline = now() + (${PACK_CHOICE_DAYS} || ' days')::interval where id = ${id} and buyer_id = ${context.userId}`;
     await sql`update packs set status = 'ripped' where id = ${loaded.row.pack_id}`;
     return { ok: true, cards };
   });
@@ -795,15 +911,29 @@ export const markShipped = createServerFn({ method: "POST" })
     const rows = await sql<{ pack_id: string }>`
       update pack_orders
       set status = 'shipped', carrier = ${data.carrier}, tracking = ${data.tracking}, ship_update = ${data.note}
-      where id = ${data.orderId} and seller_id = ${context.userId} and status = 'ripped'
+      where id = ${data.orderId} and seller_id = ${context.userId} and status in ('ship', 'ripped')
       returning pack_id
     `;
     if (!rows[0]) return fail("Ship it after the rip, and only if you are the seller.");
+    const priced = await sql<{ price_cents: number; seller_id: string }>`
+      select price_cents, seller_id from pack_orders where id = ${data.orderId}
+    `;
     await sql`update packs set status = 'shipped' where id = ${rows[0].pack_id}`;
+    await sql`
+      update card_locks
+      set reason = 'shipment', ref_id = ${data.orderId}, label = ${lockBadge("shipment")}
+      where reason = 'pack' and ref_id = ${rows[0].pack_id}
+    `;
     try {
       await releasePackFunds(sql, data.orderId);
     } catch {
       // Shipping still stands. The transfer can be retried from Stripe if the seller is not ready.
+    }
+    if (priced[0]) {
+      const share = shipPayout(n(priced[0].price_cents));
+      await releaseEarning(sql, priced[0].seller_id, share.sellerCents, data.orderId, "Shipped with tracking");
+      await settleShipFee(sql, data.orderId, share.platformCents);
+      await releasePlatformFee(sql, data.orderId, "sale_fee");
     }
     return { ok: true };
   });
@@ -820,6 +950,22 @@ export const markReceived = createServerFn({ method: "POST" })
     `;
     if (!rows[0]) return fail("Only the buyer can mark a shipped box received.");
     await sql`update packs set status = 'received' where id = ${rows[0].pack_id}`;
+    const slots = await sql<{ vault_card_id: string }>`
+      select vault_card_id from pack_rips where order_id = ${id} and vault_card_id is not null
+    `;
+    for (const slot of slots) {
+      await sql`
+        insert into ownership_events (id, vault_card_id, from_user_id, to_user_id, order_id, kind)
+        select ${crypto.randomUUID()}, ${slot.vault_card_id}, user_id, ${context.userId}, ${id}, 'ship'
+        from vault_cards where id = ${slot.vault_card_id}
+      `;
+      await sql`
+        update vault_cards
+        set user_id = ${context.userId}, notes = ${"Received from a pack."}, updated_at = now()
+        where id = ${slot.vault_card_id}
+      `;
+    }
+    await sql`delete from card_locks where ref_id = ${id} or ref_id = ${rows[0].pack_id}`;
     return { ok: true };
   });
 
@@ -847,12 +993,11 @@ export const getHouse = createServerFn({ method: "GET" })
   .middleware([authMiddleware])
   .handler(async ({ context }): Promise<{ payout: string; mine: boolean }> => {
     const sql = await getSql();
-    const rows = await sql<{ owner_id: string; payout_note: string }>`
-      select owner_id, payout_note from house_desk where id = 'house'
+    const mine = await grantCreator(sql, context.userId);
+    const rows = await sql<{ payout_note: string }>`
+      select payout_note from house_desk where id = 'house' and owner_id = ${context.userId}
     `;
-    const row = rows[0];
-    if (!row) return { payout: cashAppLabel(), mine: true };
-    return { payout: row.payout_note || cashAppLabel(), mine: row.owner_id === context.userId };
+    return { payout: rows[0]?.payout_note || housePayoutLabel(), mine };
   });
 
 function parseHouse(input: unknown) {
@@ -864,17 +1009,16 @@ export const setHouse = createServerFn({ method: "POST" })
   .validator(parseHouse)
   .middleware([authMiddleware])
   .handler(async ({ context, data: payout }): Promise<{ ok: true } | ApiFail> => {
-    if (payout.length < 4) return fail("Say where the 20% goes.");
+    if (payout.length < 4) return fail("Say where the payout goes.");
     const sql = await getSql();
+    if (!(await isVerifiedCreator(sql, context.userId))) return fail("Only the verified Creator can change the payout note.");
     const rows = await sql<{ id: string }>`
-      insert into house_desk (id, owner_id, payout_note)
-      values ('house', ${context.userId}, ${payout})
-      on conflict (id) do update
-        set payout_note = excluded.payout_note, updated_at = now()
-        where house_desk.owner_id = excluded.owner_id
+      update house_desk
+      set payout_note = ${payout}, updated_at = now()
+      where id = 'house' and owner_id = ${context.userId}
       returning id
     `;
-    if (!rows[0]) return fail("Only the house can change where the 20% is sent.");
+    if (!rows[0]) return fail("Only the verified Creator can change the payout note.");
     return { ok: true };
   });
 
@@ -892,54 +1036,37 @@ export const sellBack = createServerFn({ method: "POST" })
       left join vault_cards v on v.id = r.vault_card_id
       where r.order_id = ${id}
     `;
-    if (!slots.length) return fail("Nothing to sell back.");
+    if (!slots.length) return fail("Nothing to return.");
     for (const slot of slots) {
-      if (!slot.vault_card_id || slot.owner !== context.userId) {
-        return fail("Sell-back needs every card still in your vault.");
+      if (!slot.vault_card_id || (slot.owner !== context.userId && slot.owner !== loaded.row.seller_id)) {
+        return fail("Return for credit needs every card still unsold.");
       }
     }
     const split = sellSplit(n(loaded.row.price_cents));
-    const card = Boolean(loaded.row.stripe_payment);
-    if (card && loaded.row.stripe_payment) {
-      try {
-        await refundPackCharge(loaded.row.stripe_payment, split.refundCents);
-      } catch (error) {
-        return fail(error instanceof Error ? error.message : "The card refund failed.");
-      }
-    }
+    await voidPendingEarning(sql, loaded.row.seller_id, id);
+    await creditWallet(sql, context.userId, split.refundCents, "return", id, "Return cards, 80% of the pack price");
+    await creditWallet(sql, loaded.row.seller_id, split.sellerCents, "earning", id, "Pack return, 10%");
     for (const slot of slots) {
-      const note = `Sold back from “${loaded.row.title}”. Returned to the seller.`;
+      const note = `Returned from “${loaded.row.title}”. Back with the seller.`;
       await sql`
         update vault_cards
-        set user_id = ${loaded.row.seller_id}, scan_id = ${slot.scan_id}, purchase_cents = null, notes = ${note}, updated_at = now()
-        where id = ${slot.vault_card_id} and user_id = ${context.userId}
+        set user_id = ${loaded.row.seller_id}, custody_user_id = null, scan_id = ${slot.scan_id}, notes = ${note}, updated_at = now()
+        where id = ${slot.vault_card_id}
       `;
     }
     const updated = await sql<{ id: string }>`
       update pack_orders
-      set status = 'sellback', refund_cents = ${split.refundCents}, house_cents = ${split.houseCents},
-          house_paid = ${card}, refund_sent = ${card}
+      set status = 'returned', refund_cents = ${split.refundCents}, house_cents = ${split.houseCents}, seller_cents = ${split.sellerCents},
+          house_paid = true, refund_sent = true
       where id = ${id} and buyer_id = ${context.userId} and status = 'ripped'
       returning id
     `;
     if (!updated[0]) return fail("This deal already moved.");
-    await sql`update packs set status = 'sellback' where id = ${loaded.row.pack_id}`;
-    if (card) {
-      await sql`
-        insert into house_profit (id, amount_cents, kind, ref_id, status)
-        select ${crypto.randomUUID()}, ${split.houseCents}, 'house_cut', ${id}, 'held'
-        where not exists (select 1 from house_profit where ref_id = ${id})
-      `;
-    } else {
-      await sql`
-        insert into house_payments (id, user_id, kind, ref_id, amount_cents, status)
-        values (${crypto.randomUUID()}, ${loaded.row.seller_id}, 'house_cut', ${id}, ${split.houseCents}, 'due')
-      `;
-    }
-    const where = card ? "the card" : await houseNote(sql);
-    const body = card
-      ? `Selling the stack back. Refund ${money(split.refundCents)} (80%) to the card. ${money(split.houseCents)} (20%) stays with the house. Don’t ship.`
-      : `Selling the stack back. Refund me ${money(split.refundCents)} (80%). The ${money(split.houseCents)} house cut (20%) is charged in the app and settles to ${where}. Don’t ship.`;
+    await sql`update packs set status = 'returned' where id = ${loaded.row.pack_id}`;
+    await sql`delete from card_locks where ref_id = ${loaded.row.pack_id} and reason = 'pack'`;
+    await voidPlatformFee(sql, id, "ship_fee");
+    await recordReturnFee(sql, id, split.houseCents);
+    const body = `Return cards. ${money(split.refundCents)} (80%) is in the buyer's wallet. Seller earnings ${money(split.sellerCents)} (10%). Platform ${money(split.houseCents)} (10%). Cards are back with the seller.`;
     await sql`
       insert into pack_messages (id, order_id, sender_id, body)
       values (${crypto.randomUUID()}, ${id}, ${context.userId}, ${line(body, 500)})

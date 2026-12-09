@@ -32,7 +32,7 @@ function Pitch() {
           <p className="kicker">RawVault Rips</p>
           <h1 className="mt-3 font-display text-5xl leading-none md:text-6xl">Your cards. Your packs.</h1>
           <p className="mt-4 text-base text-muted">
-            RawVault is the collection. Scan what you own, see what the stack is worth, then build a pack from those cards and put it up for someone else to buy. You take the money. You ship the box.
+            RawVault is the collection. Scan what you own, see a sourced price when the comps exist, then list a pack or a single card. Buyers pay in the app. You ship, or the buyer can cash the pack out.
           </p>
           <div className="mt-6 flex flex-col gap-2 sm:flex-row">
             <Link to="/login" className={buttonClasses("primary")}>
@@ -139,10 +139,8 @@ function Desk() {
         </div>
       </header>
 
-      {data.plan.billing === "preview" ? (
-        <p className="text-sm text-muted">
-          Pro is unlocked on this account without a card. Stripe replaces that button when billing is connected.
-        </p>
+      {data.plan.billing === "creator" ? (
+        <p className="text-sm text-muted">Creator account.</p>
       ) : null}
       {!data.plan.pro ? <HouseAd /> : null}
 
