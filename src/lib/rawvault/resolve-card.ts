@@ -1,7 +1,8 @@
 import type { Sql } from "@/lib/db";
 import { ebayRawListings, pricesFor, searchCatalogs } from "@/lib/rawvault/catalog";
+import { routeGame } from "@/lib/rawvault/scan-categories";
 import type { CatalogMatch, MarketView, ValueLink } from "@/lib/rawvault/types";
-import { catalogFamily, keepMask, normalizeIdentity, summarizeCents, type CardIdentity } from "@/lib/rawvault/value-math";
+import { keepMask, normalizeIdentity, summarizeCents, type CardIdentity } from "@/lib/rawvault/value-math";
 
 export type ResolvedCard = {
   identityKey: string;
@@ -30,10 +31,11 @@ export async function resolveCard(
   query: CardIdentity & { category?: string },
   opts?: { force?: boolean; pinned?: CatalogMatch },
 ): Promise<ResolvedCard> {
-  const family = catalogFamily(query.game, query.category ?? "");
-  const identity: CardIdentity = { ...query, game: family === "cards" ? query.game || "cards" : family };
+  const identity: CardIdentity = { ...query, game: routeGame(query.category, query.game) };
+  const langSuffix = query.language && query.language !== "en" ? `|${query.language}` : "";
+  const keyFor = (card: CardIdentity) => normalizeIdentity(card) + langSuffix;
   if (opts?.pinned) {
-    const keyed = normalizeIdentity({
+    const keyed = keyFor({
       game: identity.game,
       year: opts.pinned.year || identity.year,
       setName: opts.pinned.setName || identity.setName,
@@ -68,7 +70,7 @@ export async function resolveCard(
   const best = found.candidates.find((row) => row.accepted) ?? null;
   if (!best) {
     return {
-      identityKey: normalizeIdentity(identity),
+      identityKey: keyFor(identity),
       status: "unverified",
       catalog: null,
       candidates: found.candidates.slice(0, 5).map((row) => row.match),
@@ -76,7 +78,7 @@ export async function resolveCard(
       providerNotes: found.notes,
     };
   }
-  const keyed = normalizeIdentity({
+  const keyed = keyFor({
     game: identity.game,
     year: best.match.year || identity.year,
     setName: best.match.setName || identity.setName,

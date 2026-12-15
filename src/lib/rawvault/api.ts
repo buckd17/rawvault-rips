@@ -7,6 +7,8 @@ import { grantCreator } from "@/lib/rawvault/creator";
 import { recomputePlan } from "@/lib/rawvault/entitlements";
 import { clip } from "@/lib/rawvault/format";
 import { caps } from "@/lib/rawvault/limits";
+import { deskFields, isScanCategory, isScanLanguage, visionHint } from "@/lib/rawvault/scan-categories";
+import { chargeDecision } from "@/lib/rawvault/scan-limits";
 import { visibleLock } from "@/lib/rawvault/deal-math";
 import { extractJson, parseAi, VISION_PROMPT, type AiRead } from "@/lib/rawvault/parse-ai";
 import { resolveCard } from "@/lib/rawvault/resolve-card";
@@ -14,7 +16,6 @@ import { applyStoredWhop } from "@/lib/rawvault/whop";
 import type {
   AlertRow,
   ApiFail,
-  CatalogMatch,
   DeskData,
   Holding,
   IdentityBlob,
@@ -164,18 +165,26 @@ async function loadPlan(sql: Sql, userId: string): Promise<PlanInfo> {
   };
 }
 
-async function chargeScan(sql: Sql, userId: string, cap: number): Promise<number | null> {
+async function chargeScan(
+  sql: Sql,
+  userId: string,
+  cap: number,
+  decision: { allow: boolean; consume: number },
+): Promise<number | null> {
+  if (!decision.allow) return null;
+  if (decision.consume === 0) return 0;
   const rows = await sql<{ scans_today: number }>`
     update vault_profiles
-    set scans_today = scans_today + 1
-    where user_id = ${userId} and scans_today < ${cap}
+    set scans_today = scans_today + ${decision.consume}
+    where user_id = ${userId} and scans_today + ${decision.consume} <= ${cap}
     returning scans_today
   `;
   return rows[0] ? n(rows[0].scans_today) : null;
 }
 
-async function refundScan(sql: Sql, userId: string) {
-  await sql`update vault_profiles set scans_today = greatest(0, scans_today - 1) where user_id = ${userId}`;
+async function refundScan(sql: Sql, userId: string, count = 1) {
+  if (count <= 0) return;
+  await sql`update vault_profiles set scans_today = greatest(0, scans_today - ${count}) where user_id = ${userId}`;
 }
 
 function fail(error: string, code?: string): ApiFail {
@@ -232,6 +241,7 @@ function readIdentity(v: unknown): IdentityBlob {
     providerNotes: Array.isArray(row.providerNotes) ? row.providerNotes : [],
     aiEstimate: row.aiEstimate ?? null,
     confirmed: row.confirmed === true,
+    language: typeof row.language === "string" ? row.language : undefined,
   };
 }
 
@@ -376,23 +386,32 @@ export const getDesk = createServerFn({ method: "GET" })
     };
   });
 
-function parseScanInput(input: unknown): { front: string; back: string | null } {
-  const row = input && typeof input === "object" ? (input as { front?: unknown; back?: unknown }) : {};
+function parseScanInput(input: unknown): { front: string; back: string | null; category: string; language: string } {
+  const row =
+    input && typeof input === "object" ? (input as { front?: unknown; back?: unknown; category?: unknown; language?: unknown }) : {};
   if (typeof row.front !== "string" || !row.front) throw new Error("A front photo is required.");
   assertImage(row.front, "Front");
-  if (row.back == null || row.back === "") return { front: row.front, back: null };
+  const category = typeof row.category === "string" && isScanCategory(row.category) ? row.category : "";
+  const language = typeof row.language === "string" && isScanLanguage(row.language) ? row.language : "en";
+  if (row.back == null || row.back === "") return { front: row.front, back: null, category, language };
   if (typeof row.back !== "string") throw new Error("Back photo was unreadable.");
   assertImage(row.back, "Back");
-  return { front: row.front, back: row.back };
+  return { front: row.front, back: row.back, category, language };
 }
 
 export const scanCard = createServerFn({ method: "POST" })
   .validator(parseScanInput)
   .middleware([authMiddleware])
-  .handler(async ({ context, data }): Promise<{ ok: true; id: string } | ApiFail> => {
+  .handler(async ({ context, data }): Promise<{ ok: true; id: string; scan: ScanView } | ApiFail> => {
     const sql = await getSql();
     const plan = await loadPlan(sql, context.userId);
-    const charged = await chargeScan(sql, context.userId, plan.scanCap);
+    const decision = chargeDecision({
+      plan: plan.plan,
+      creator: plan.sources.creator,
+      scansUsed: plan.scansUsed,
+      cards: 1,
+    });
+    const charged = await chargeScan(sql, context.userId, plan.scanCap, decision);
     if (charged == null) {
       return fail(
         plan.pro
@@ -403,7 +422,7 @@ export const scanCard = createServerFn({ method: "POST" })
     }
     try {
       const content: unknown[] = [
-        { type: "text", text: VISION_PROMPT },
+        { type: "text", text: data.category ? `${VISION_PROMPT}\n${visionHint(data.category, data.language)}` : VISION_PROMPT },
         { type: "image_url", image_url: { url: data.front, detail: "high" } },
       ];
       if (data.back) {
@@ -416,22 +435,28 @@ export const scanCard = createServerFn({ method: "POST" })
         !slab && read.market && read.market.ladder.raw > 0
           ? { cents: read.market.ladder.raw, note: "AI estimate (unsourced). Hidden unless you open it." }
           : null;
+      const desk = deskFields(data.category, read);
       let identity = emptyIdentity(slab ? "slab" : "unverified");
       let market: MarketView | null = null;
       let marketSource: string | null = null;
       if (!slab && read.identified) {
-        const resolved = await resolveCard(sql, identityQuery(read));
+        const resolved = await resolveCard(sql, {
+          ...identityQuery({ ...read, category: desk.category, sport: desk.sport }),
+          category: data.category,
+          language: data.language,
+        });
         identity = {
           status: resolved.status,
           catalog: resolved.catalog,
           candidates: resolved.candidates,
           providerNotes: resolved.providerNotes,
           aiEstimate,
+          language: data.language,
         };
         market = resolved.market;
         marketSource = resolved.market ? "sourced" : null;
       } else {
-        identity = { ...identity, aiEstimate };
+        identity = { ...identity, aiEstimate, language: data.language };
       }
       const id = crypto.randomUUID();
       await sql`
@@ -442,7 +467,7 @@ export const scanCard = createServerFn({ method: "POST" })
           identity, slab
         ) values (
           ${id}, ${context.userId}, ${data.front}, ${data.back}, ${read.identified && !slab},
-          ${read.category}, ${read.sport}, ${read.player}, ${read.setName}, ${read.year},
+          ${desk.category}, ${desk.sport}, ${read.player}, ${read.setName}, ${read.year},
           ${read.cardNumber}, ${read.parallel}, ${read.variant}, ${read.rookie},
           ${read.confidence}, ${JSON.stringify(read.subgrades)}::jsonb, ${read.psaEstimate},
           ${read.rawScore}, ${read.psa10}, ${read.psa9}, ${read.psa8},
@@ -451,9 +476,14 @@ export const scanCard = createServerFn({ method: "POST" })
           ${JSON.stringify(identity)}::jsonb, ${slab}
         )
       `;
-      return { ok: true, id };
+      const stored = await sql<Record<string, unknown>>`
+        select * from scans where id = ${id} and user_id = ${context.userId}
+      `;
+      const row = stored[0];
+      if (!row) throw new Error("The read did not save.");
+      return { ok: true, id, scan: toScanView(row, plan.pro) };
     } catch (error) {
-      await refundScan(sql, context.userId);
+      await refundScan(sql, context.userId, decision.consume);
       const message = error instanceof Error ? error.message : "The read failed.";
       return fail(message, "ai");
     }
@@ -937,6 +967,65 @@ export const repriceHolding = createServerFn({ method: "POST" })
       where id = ${id} and user_id = ${context.userId}
     `;
     return { ok: true, mode: resolved.market ? "sourced" : "none" };
+  });
+
+export const repriceScan = createServerFn({ method: "POST" })
+  .validator((input: unknown) => {
+    const row = input && typeof input === "object" ? (input as { scanId?: unknown; parallel?: unknown }) : {};
+    const scanId = typeof row.scanId === "string" ? row.scanId : "";
+    if (!isId(scanId)) throw new Error("Missing read.");
+    return { scanId, parallel: clip(row.parallel, 80) };
+  })
+  .middleware([authMiddleware])
+  .handler(async ({ context, data }): Promise<{ ok: true; scan: ScanView } | ApiFail> => {
+    const sql = await getSql();
+    const rows = await sql<Record<string, unknown>>`
+      select * from scans where id = ${data.scanId} and user_id = ${context.userId}
+    `;
+    const scan = rows[0];
+    if (!scan) return fail("That read is not on this desk.", "missing");
+    const identity = readIdentity(scan.identity);
+    const storedCategory = String(scan.category ?? "");
+    const sport = String(scan.sport ?? "");
+    const routeCategory = storedCategory === "tcg" ? (sport === "magic" ? "mtg" : sport) : "sports";
+    const resolved = await resolveCard(
+      sql,
+      {
+        game: sport || storedCategory,
+        year: String(scan.year ?? ""),
+        setName: String(scan.set_name ?? ""),
+        player: String(scan.player ?? ""),
+        number: String(scan.card_number ?? ""),
+        parallel: data.parallel,
+        category: routeCategory,
+        language: identity.language ?? "en",
+      },
+      { force: true, pinned: identity.catalog ?? undefined },
+    );
+    const next: IdentityBlob = {
+      status: identity.catalog ? "matched" : resolved.status,
+      catalog: identity.catalog ?? resolved.catalog,
+      candidates: identity.candidates.length ? identity.candidates : resolved.candidates,
+      providerNotes: resolved.providerNotes,
+      aiEstimate: identity.aiEstimate,
+      confirmed: identity.confirmed,
+      language: identity.language,
+    };
+    await sql`
+      update scans set
+        parallel = ${data.parallel},
+        identity = ${JSON.stringify(next)}::jsonb,
+        market = ${resolved.market ? JSON.stringify(resolved.market) : null}::jsonb,
+        market_source = ${resolved.market ? "sourced" : null}
+      where id = ${data.scanId} and user_id = ${context.userId}
+    `;
+    const plan = await loadPlan(sql, context.userId);
+    const updated = await sql<Record<string, unknown>>`
+      select * from scans where id = ${data.scanId} and user_id = ${context.userId}
+    `;
+    const row = updated[0];
+    if (!row) return fail("That read is not on this desk.", "missing");
+    return { ok: true, scan: toScanView(row, plan.pro) };
   });
 
 export const confirmCatalog = createServerFn({ method: "POST" })

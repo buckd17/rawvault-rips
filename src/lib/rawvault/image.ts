@@ -20,6 +20,26 @@ export async function fileToJpeg(file: Blob, maxEdge = 1280): Promise<string> {
   return data;
 }
 
+export function canvasToJpeg(source: HTMLCanvasElement, maxEdge = 1280): string {
+  const scale = Math.min(1, maxEdge / Math.max(source.width, source.height));
+  const width = Math.max(1, Math.round(source.width * scale));
+  const height = Math.max(1, Math.round(source.height * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Could not prepare that image.");
+  ctx.drawImage(source, 0, 0, width, height);
+  let quality = 0.72;
+  let data = canvas.toDataURL("image/jpeg", quality);
+  while (data.length > 900_000 && quality > 0.46) {
+    quality -= 0.08;
+    data = canvas.toDataURL("image/jpeg", quality);
+  }
+  if (data.length > 1_500_000) throw new Error("That image is still too large. Crop closer and try again.");
+  return data;
+}
+
 function loadBitmap(file: Blob): Promise<ImageBitmap> {
   if (typeof createImageBitmap === "function") {
     return createImageBitmap(file).catch(() => drawViaImage(file));
