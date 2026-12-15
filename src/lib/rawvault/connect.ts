@@ -1,7 +1,8 @@
 import { createServerFn } from "@tanstack/react-start";
 import { getSql, type Sql } from "@/lib/db";
 import { authMiddleware } from "@/lib/auth/middleware";
-import { creditWallet, queueEarning, spendWallet } from "@/lib/rawvault/balances";
+import { creditWallet, queueEarning, refundCheckoutWallet, spendWallet } from "@/lib/rawvault/balances";
+import { abandonCardCheckout, abandonPackCheckout, checkoutExpiresAt } from "@/lib/rawvault/checkout-hold";
 import { closeDisputedCharge, freezeDisputedCharge, rememberCharge } from "@/lib/rawvault/disputes";
 import { applyCardCheckout } from "@/lib/rawvault/listings";
 import { queuePlatformFee, recordSubscription } from "@/lib/rawvault/platform-revenue";
@@ -230,13 +231,27 @@ export const startPackPay = createServerFn({ method: "POST" })
       price_cents: number;
       status: string;
       title: string;
+      stripe_session: string | null;
+      wallet_cents: number;
     }>`
-      select o.id, o.seller_id, o.price_cents, o.status, p.title
+      select o.id, o.seller_id, o.price_cents, o.status, p.title, o.stripe_session, o.wallet_cents
       from pack_orders o join packs p on p.id = o.pack_id
       where o.id = ${data.orderId} and o.buyer_id = ${context.userId}
     `;
     const order = orders[0];
     if (!order || order.status !== "committed") return fail("This deal is not waiting on payment.");
+    if (order.stripe_session?.startsWith("cs_") && stripeOn()) {
+      const existing = await stripe<Session>("GET", `checkout/sessions/${order.stripe_session}`);
+      if ((existing.status === "complete" || existing.payment_status === "paid") && existing.metadata?.kind === "pack") {
+        await applyCheckoutSession(sql, existing);
+        return { ok: true, url: `${origin}/orders/${order.id}` };
+      }
+      if (existing.status === "open" && existing.url) return { ok: true, url: existing.url };
+      if (existing.status === "expired") {
+        await abandonPackCheckout(sql, order.id);
+        return fail("Checkout expired. The wallet hold was returned. Commit the pack again.");
+      }
+    }
     const seller = await sql<{ account_id: string; charges_enabled: boolean }>`
       select account_id, charges_enabled from stripe_accounts where user_id = ${order.seller_id}
     `;
@@ -258,21 +273,34 @@ export const startPackPay = createServerFn({ method: "POST" })
       return { ok: true, url: `${origin}/orders/${order.id}` };
     }
     const success = `${origin}/orders/${order.id}?session_id={CHECKOUT_SESSION_ID}`;
-    const session = await stripe<Session>("POST", "checkout/sessions", {
-      mode: "payment",
-      cancel_url: `${origin}/orders/${order.id}?credit=1`,
-      client_reference_id: context.userId,
-      "line_items[0][quantity]": "1",
-      "line_items[0][price_data][currency]": "usd",
-      "line_items[0][price_data][unit_amount]": String(due),
-      "line_items[0][price_data][product_data][name]": order.title.slice(0, 80) || "Pack",
-      "payment_intent_data[transfer_group]": order.id,
-      "metadata[kind]": "pack",
-      "metadata[order_id]": order.id,
-      "metadata[user_id]": context.userId,
-      success_url: success,
-    });
-    if (!session.url) return fail("Stripe did not return a checkout link.");
+    let session: Session;
+    try {
+      session = await stripe<Session>("POST", "checkout/sessions", {
+        mode: "payment",
+        cancel_url: `${origin}/orders/${order.id}?credit=1`,
+        client_reference_id: context.userId,
+        expires_at: String(checkoutExpiresAt()),
+        "line_items[0][quantity]": "1",
+        "line_items[0][price_data][currency]": "usd",
+        "line_items[0][price_data][unit_amount]": String(due),
+        "line_items[0][price_data][product_data][name]": order.title.slice(0, 80) || "Pack",
+        "payment_intent_data[transfer_group]": order.id,
+        "metadata[kind]": "pack",
+        "metadata[order_id]": order.id,
+        "metadata[user_id]": context.userId,
+        success_url: success,
+      });
+    } catch (error) {
+      await refundCheckoutWallet(sql, context.userId, wallet, order.id);
+      await sql`update pack_orders set wallet_cents = 0 where id = ${order.id}`;
+      return fail(error instanceof Error ? error.message : "Stripe did not open checkout.");
+    }
+    if (!session.url) {
+      await refundCheckoutWallet(sql, context.userId, wallet, order.id);
+      await sql`update pack_orders set wallet_cents = 0 where id = ${order.id}`;
+      return fail("Stripe did not return a checkout link.");
+    }
+    await sql`update pack_orders set stripe_session = ${session.id} where id = ${order.id}`;
     return { ok: true, url: session.url };
   });
 
@@ -419,6 +447,12 @@ export async function handleStripeWebhook(raw: string, signature: string | null)
   }
   try {
   const object = event.data?.object;
+  if (event.type === "checkout.session.expired" && object && "id" in object) {
+    const session = object as Session;
+    const orderId = session.metadata?.order_id || "";
+    if (orderId && session.metadata?.kind === "pack") await abandonPackCheckout(sql, orderId);
+    if (orderId && session.metadata?.kind === "card") await abandonCardCheckout(sql, orderId);
+  }
   if (event.type === "checkout.session.completed" && object && "id" in object) {
     const session = object as Session & { amount_total?: number };
     if (session.metadata?.kind === "deposit" && session.id) {

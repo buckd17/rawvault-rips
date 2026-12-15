@@ -2,7 +2,8 @@ import { createServerFn } from "@tanstack/react-start";
 import { getSql, type Sql } from "@/lib/db";
 import { authMiddleware } from "@/lib/auth/middleware";
 import { releasePackFunds } from "@/lib/rawvault/connect";
-import { creditWallet, releaseEarning, restoreWallet, spendWallet, voidPendingEarning } from "@/lib/rawvault/balances";
+import { abandonPackCheckout } from "@/lib/rawvault/checkout-hold";
+import { creditWallet, releaseEarning, voidPendingEarning } from "@/lib/rawvault/balances";
 import { recomputePlan } from "@/lib/rawvault/entitlements";
 import {
   PACK_CHOICE_DAYS,
@@ -830,20 +831,12 @@ export const cancelDeal = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .handler(async ({ context, data: id }): Promise<{ ok: true } | ApiFail> => {
     const sql = await getSql();
-    const rows = await sql<{ pack_id: string }>`
-      update pack_orders set status = 'cancelled'
+    const rows = await sql<{ id: string }>`
+      select id from pack_orders
       where id = ${id} and status = 'committed' and (buyer_id = ${context.userId} or seller_id = ${context.userId})
-      returning pack_id
     `;
     if (!rows[0]) return fail("This deal can only be cancelled before it is marked paid.");
-    const held = await sql<{ wallet_cents: number; buyer_id: string }>`
-      select wallet_cents, buyer_id from pack_orders where id = ${id}
-    `;
-    if (held[0] && Number(held[0].wallet_cents) > 0) {
-      await restoreWallet(sql, held[0].buyer_id, Number(held[0].wallet_cents), id);
-      await sql`update pack_orders set wallet_cents = 0 where id = ${id}`;
-    }
-    await sql`update packs set status = 'open' where id = ${rows[0].pack_id} and status = 'held'`;
+    await abandonPackCheckout(sql, id);
     return { ok: true };
   });
 

@@ -1,7 +1,8 @@
 import { createServerFn } from "@tanstack/react-start";
 import { getSql, type Sql } from "@/lib/db";
 import { authMiddleware } from "@/lib/auth/middleware";
-import { queueEarning, releaseEarning, restoreWallet, spendWallet } from "@/lib/rawvault/balances";
+import { queueEarning, refundCheckoutWallet, releaseEarning, spendWallet } from "@/lib/rawvault/balances";
+import { abandonCardCheckout, checkoutExpiresAt } from "@/lib/rawvault/checkout-hold";
 import { cardSalePayout, CARD_SHIP_DAYS, listingBlock, lockBadge, type SaleFacts } from "@/lib/rawvault/deal-math";
 import { rememberCharge } from "@/lib/rawvault/disputes";
 import { clip, dollarsToCents, money } from "@/lib/rawvault/format";
@@ -369,6 +370,31 @@ export const startCardPay = createServerFn({ method: "POST" })
       return { ok: true, url: `${origin.origin}/sales/${existing[0].id}` };
     }
     let orderId = existing[0]?.id || "";
+    if (orderId && stripeOn()) {
+      const open = await sql<{ stripe_session: string | null }>`
+        select stripe_session from card_orders where id = ${orderId} and status = 'committed'
+      `;
+      const sessionId = open[0]?.stripe_session;
+      if (sessionId?.startsWith("cs_")) {
+        const existingSession = await stripe<{
+          url?: string;
+          status?: string;
+          payment_status?: string;
+          id?: string;
+          payment_intent?: string | { id?: string; latest_charge?: string | { id: string } } | null;
+          metadata?: { order_id?: string; kind?: string };
+        }>("GET", `checkout/sessions/${sessionId}`);
+        if (existingSession.status === "open" && existingSession.url) return { ok: true, url: existingSession.url };
+        if (existingSession.status === "complete" || existingSession.payment_status === "paid") {
+          await applyCardCheckout(sql, existingSession);
+          return { ok: true, url: `${origin.origin}/sales/${orderId}` };
+        }
+        if (existingSession.status === "expired") {
+          await abandonCardCheckout(sql, orderId);
+          return fail("Checkout expired. The wallet hold was returned. Start the purchase again.");
+        }
+      }
+    }
     if (!orderId) {
       const purse = await sql<{ balance_cents: number; frozen_cents: number }>`
         select balance_cents, frozen_cents from wallets where user_id = ${context.userId}
@@ -407,18 +433,31 @@ export const startCardPay = createServerFn({ method: "POST" })
     params.set("line_items[0][price_data][unit_amount]", String(due));
     params.set("line_items[0][price_data][product_data][name]", listing.title.slice(0, 80) || "Card");
     params.set("payment_intent_data[transfer_group]", orderId);
+    params.set("expires_at", String(checkoutExpiresAt()));
     params.set("metadata[kind]", "card");
     params.set("metadata[order_id]", orderId);
     params.set("metadata[seller_id]", listing.seller_id);
     params.set("metadata[user_id]", context.userId);
     const key = process.env.STRIPE_SECRET_KEY?.trim();
-    const res = await fetch("https://api.stripe.com/v1/checkout/sessions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/x-www-form-urlencoded" },
-      body: `${params.toString()}&success_url=${encodeURIComponent(success).replace("%7BCHECKOUT_SESSION_ID%7D", "{CHECKOUT_SESSION_ID}")}`,
-    });
-    const json = (await res.json()) as { url?: string; error?: { message?: string } };
-    if (!res.ok || !json.url) return fail(json.error?.message || "Stripe did not return a checkout link.");
+    let res: Response;
+    try {
+      res = await fetch("https://api.stripe.com/v1/checkout/sessions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/x-www-form-urlencoded" },
+        body: `${params.toString()}&success_url=${encodeURIComponent(success).replace("%7BCHECKOUT_SESSION_ID%7D", "{CHECKOUT_SESSION_ID}")}`,
+      });
+    } catch (error) {
+      await refundCheckoutWallet(sql, context.userId, wallet, orderId);
+      await sql`update card_orders set wallet_cents = 0 where id = ${orderId}`;
+      return fail(error instanceof Error ? error.message : "Stripe did not open checkout.");
+    }
+    const json = (await res.json()) as { id?: string; url?: string; error?: { message?: string } };
+    if (!res.ok || !json.url || !json.id) {
+      await refundCheckoutWallet(sql, context.userId, wallet, orderId);
+      await sql`update card_orders set wallet_cents = 0 where id = ${orderId}`;
+      return fail(json.error?.message || "Stripe did not return a checkout link.");
+    }
+    await sql`update card_orders set stripe_session = ${json.id} where id = ${orderId}`;
     return { ok: true, url: json.url };
   });
 
@@ -458,9 +497,7 @@ export const cancelCardHold = createServerFn({ method: "POST" })
     `;
     const row = rows[0];
     if (!row) return fail("That checkout is no longer open.");
-    await sql`update card_orders set status = 'cancelled' where id = ${orderId} and status = 'committed'`;
-    await sql`update card_listings set status = 'open' where id = ${row.listing_id} and status = 'held'`;
-    if (n(row.wallet_cents) > 0) await restoreWallet(sql, context.userId, n(row.wallet_cents), orderId);
+    await abandonCardCheckout(sql, orderId);
     return { ok: true };
   });
 
