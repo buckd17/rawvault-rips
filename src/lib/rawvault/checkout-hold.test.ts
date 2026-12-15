@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { CHECKOUT_TTL_SECONDS, checkoutExpiresAt } from "./checkout-hold.ts";
+import { CHECKOUT_TTL_SECONDS, checkoutExpiresAt } from "./checkout-ttl.ts";
 
 describe("checkout expiry", () => {
   it("stays inside Stripe's 30 minute to 24 hour window", () => {

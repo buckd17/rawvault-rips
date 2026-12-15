@@ -1,12 +1,8 @@
 import type { Sql } from "@/lib/db";
 import { refundCheckoutWallet } from "@/lib/rawvault/balances";
+import { checkoutExpiresAt } from "@/lib/rawvault/checkout-ttl";
 
-/** Stripe's minimum checkout lifetime is 30 minutes. Stay just above it. */
-export const CHECKOUT_TTL_SECONDS = 32 * 60;
-
-export function checkoutExpiresAt(nowMs = Date.now()): number {
-  return Math.floor(nowMs / 1000) + CHECKOUT_TTL_SECONDS;
-}
+export { CHECKOUT_TTL_SECONDS, checkoutExpiresAt } from "@/lib/rawvault/checkout-ttl";
 
 function n(v: unknown) {
   const x = typeof v === "number" ? v : Number(v);
