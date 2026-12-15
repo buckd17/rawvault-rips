@@ -278,10 +278,16 @@ export const withdrawEarnings = createServerFn({ method: "POST" })
     `;
     const amount = cashAvailable(n(rows[0]?.balance_cents), n(rows[0]?.held_cents), n(rows[0]?.frozen_cents)).withdrawableCents;
     if (amount < 100) return { ok: false, error: "At least $1 must be free of the deposit hold and any dispute freeze." };
-    const account = await sql<{ account_id: string; payouts_enabled: boolean }>`
+    const account = await sql<{ account_id: string; payouts_enabled: boolean | string }>`
       select account_id, payouts_enabled from stripe_accounts where user_id = ${context.userId}
     `;
-    if (!account[0]?.account_id) return { ok: false, error: "Connect Stripe before you withdraw." };
+    const payoutsOn =
+      account[0]?.payouts_enabled === true ||
+      account[0]?.payouts_enabled === "t" ||
+      account[0]?.payouts_enabled === "true";
+    if (!account[0]?.account_id || !payoutsOn) {
+      return { ok: false, error: "Finish Stripe payout setup before you withdraw." };
+    }
     const id = crypto.randomUUID();
     const claimed = await sql<{ id: string }>`
       update wallets set balance_cents = balance_cents - ${amount}
