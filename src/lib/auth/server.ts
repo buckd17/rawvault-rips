@@ -38,6 +38,11 @@ import { Pool } from "pg";
 import { ensureDbReady, getPglite } from "../db";
 import { emailAndPasswordEnabled } from "./email-password";
 import { sendVerificationEmail } from "./resend-email";
+import {
+  blockUnverifiedCreatorSignIn,
+  clearCreatorPasswordOnVerifiedOAuth,
+  guardCreatorAccountLink,
+} from "./creator-guard";
 import { GATE_PROVIDER_ID, gateIdentitySessions } from "./gate-session.server";
 import { GROK_PROVIDERS } from "./providers";
 import { pgliteDialect } from "./pglite-dialect";
@@ -184,6 +189,24 @@ export const auth = betterAuth({
   // See `trustedOrigins` construction above — must cover live preview hosts AND
   // local loopback variants, or clients get "Invalid origin".
   trustedOrigins,
+
+  databaseHooks: {
+    account: {
+      create: {
+        before: async (account) => guardCreatorAccountLink(account),
+      },
+    },
+    session: {
+      create: {
+        before: async (session) => blockUnverifiedCreatorSignIn(session),
+      },
+    },
+    user: {
+      update: {
+        after: async (user, context) => clearCreatorPasswordOnVerifiedOAuth(user, context),
+      },
+    },
+  },
 
   // Encrypt broker-issued OAuth tokens at rest, and treat the broker's upstreams
   // as trusted first-party identities. The broker owns identity and X emails are
