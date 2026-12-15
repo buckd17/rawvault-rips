@@ -32,7 +32,7 @@ export type ValueLink = {
 };
 
 export type CatalogMatch = {
-  source: "pokemontcg" | "scryfall" | "sportscardspro";
+  source: "pokemontcg" | "scryfall" | "sportscardspro" | "ygoprodeck" | "optcg" | "lorcast" | "tcgdex";
   sourceLabel: string;
   id: string;
   name: string;
@@ -58,6 +58,7 @@ export type IdentityBlob = {
   providerNotes: string[];
   aiEstimate: AiEstimate | null;
   confirmed?: boolean;
+  language?: string;
 };
 
 export type ScanView = {

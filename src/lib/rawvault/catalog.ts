@@ -1,11 +1,8 @@
+import { priceDesk, searchDesk } from "@/lib/rawvault/catalog-extra";
+import { desksFor } from "@/lib/rawvault/scan-categories";
 import type { CatalogMatch, ValueLink } from "@/lib/rawvault/types";
 import type { CardIdentity } from "@/lib/rawvault/value-math";
-import {
-  acceptMatch,
-  catalogFamily,
-  isGradedListingTitle,
-  matchConfidence,
-} from "@/lib/rawvault/value-math";
+import { acceptMatch, isGradedListingTitle, matchConfidence } from "@/lib/rawvault/value-math";
 
 const COMP_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -137,6 +134,8 @@ async function searchScryfall(query: CardIdentity, notes: string[]): Promise<Pri
   if (query.player) bits.push(`!"${query.player.replace(/"/g, "")}"`);
   if (query.setName) bits.push(query.setName);
   if (query.number) bits.push(`cn:${query.number.replace(/[^\w-]/g, "")}`);
+  const lang = query.language === "zh" ? "zhs" : query.language;
+  if (lang === "en" || lang === "ja" || lang === "zhs" || lang === "ko") bits.push(`lang:${lang}`);
   const url = new URL("https://api.scryfall.com/cards/search");
   url.searchParams.set("q", bits.join(" "));
   let body: unknown;
@@ -244,6 +243,8 @@ async function searchSports(query: CardIdentity, notes: string[]): Promise<Price
 }
 
 export async function pricesFor(match: CatalogMatch, parallel: string): Promise<ValueLink[]> {
+  const extra = await priceDesk(match, parallel);
+  if (extra) return extra;
   if (match.source === "sportscardspro") {
     const loose = await loosePrice(match);
     return loose ? [loose] : [];
@@ -397,11 +398,15 @@ export async function ebayRawListings(query: CardIdentity, notes: string[]): Pro
 
 export async function searchCatalogs(query: CardIdentity): Promise<CatalogSearch> {
   const notes: string[] = [];
-  const family = catalogFamily(query.game, "");
+  const desks = desksFor(query.category, query.game);
   const tasks: Promise<PricedCandidate[]>[] = [];
-  if (family === "pokemon") tasks.push(searchPokemon(query, notes));
-  if (family === "magic") tasks.push(searchScryfall(query, notes));
-  tasks.push(searchSports(query, notes));
+  for (const desk of desks) {
+    if (desk === "pokemon" && query.language && query.language !== "en") tasks.push(searchDesk("pokemon", query, notes));
+    else if (desk === "pokemon") tasks.push(searchPokemon(query, notes));
+    else if (desk === "mtg") tasks.push(searchScryfall(query, notes));
+    else if (desk === "sports") tasks.push(searchSports(query, notes));
+    else tasks.push(searchDesk(desk, query, notes));
+  }
   const groups = await Promise.all(tasks);
   const candidates = groups.flat().sort((a, b) => b.score - a.score);
   return { candidates, notes };

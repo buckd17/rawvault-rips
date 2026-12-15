@@ -7,6 +7,10 @@ export type CardIdentity = {
   player: string;
   number: string;
   parallel: string;
+  /** Fine desk from the scanner. Empty keeps the legacy sport/category route. */
+  category?: string;
+  /** Printed language: en, ja, zh, ko. */
+  language?: string;
 };
 
 export type MatchConfidence = "high" | "medium" | "low";
@@ -177,4 +181,20 @@ export function summarizeCents(cents: number[]): {
   const high = Math.max(...kept);
   const avg = Math.round(kept.reduce((sum, value) => sum + value, 0) / kept.length);
   return { low, avg, high, count: kept.length, dropped: cents.length - kept.length };
+}
+
+/** Dollar figure safe to show as the price. Model guesses are not a price. */
+export function sourcedRawCents(
+  market: {
+    source?: string;
+    compCount?: number;
+    avg?: number | null;
+    ladder?: { raw?: number | null };
+  } | null | undefined,
+): number | null {
+  if (!market || market.source !== "sourced") return null;
+  if ((market.compCount ?? 0) <= 0) return null;
+  const cents = market.avg ?? market.ladder?.raw ?? null;
+  if (cents == null || !Number.isFinite(cents) || cents <= 0) return null;
+  return Math.round(cents);
 }
