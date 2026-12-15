@@ -904,7 +904,7 @@ export const repriceHolding = createServerFn({ method: "POST" })
     `;
     const card = rows[0];
     if (!card) return fail("That card is not in your vault.", "missing");
-    if (Boolean(card.slab)) return fail("RawVault prices raw cards. This photo looks like a slab.");
+    if (card.slab) return fail("RawVault prices raw cards. This photo looks like a slab.");
     const resolved = await resolveCard(
       sql,
       {

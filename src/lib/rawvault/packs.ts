@@ -2,7 +2,8 @@ import { createServerFn } from "@tanstack/react-start";
 import { getSql, type Sql } from "@/lib/db";
 import { authMiddleware } from "@/lib/auth/middleware";
 import { releasePackFunds } from "@/lib/rawvault/connect";
-import { creditWallet, releaseEarning, restoreWallet, spendWallet, voidPendingEarning } from "@/lib/rawvault/balances";
+import { abandonPackCheckout } from "@/lib/rawvault/checkout-hold";
+import { creditWallet, releaseEarning, voidPendingEarning } from "@/lib/rawvault/balances";
 import { recomputePlan } from "@/lib/rawvault/entitlements";
 import {
   PACK_CHOICE_DAYS,
@@ -151,6 +152,7 @@ export type DealView = {
   refundSent: boolean;
   housePaid: boolean;
   cardPaid: boolean;
+  transferError: string;
   ripped: RipCard[] | null;
   checklist: RipCard[] | null;
   messages: DealMessage[];
@@ -735,6 +737,7 @@ async function loadOrder(sql: Sql, id: string, userId: string) {
     house_paid: boolean;
     stripe_payment: string | null;
     stripe_transfer: string | null;
+    transfer_error: string;
     title: string;
     ship_from: string;
     ship_note: string;
@@ -742,7 +745,7 @@ async function loadOrder(sql: Sql, id: string, userId: string) {
   }>`
     select o.id, o.pack_id, o.buyer_id, o.seller_id, o.buyer_name, o.seller_name, o.price_cents,
            o.status, o.carrier, o.tracking, o.ship_update, o.refund_cents, o.house_cents,
-           o.refund_sent, o.house_paid, o.stripe_payment, o.stripe_transfer, p.title, p.ship_from, p.ship_note, p.pay_note
+           o.refund_sent, o.house_paid, o.stripe_payment, o.stripe_transfer, o.transfer_error, p.title, p.ship_from, p.ship_note, p.pay_note
     from pack_orders o
     join packs p on p.id = o.pack_id
     where o.id = ${id} and (o.buyer_id = ${userId} or o.seller_id = ${userId})
@@ -798,6 +801,7 @@ export const getDeal = createServerFn({ method: "POST" })
         refundSent: flag(row.refund_sent),
         housePaid: flag(row.house_paid),
         cardPaid: Boolean(row.stripe_payment),
+        transferError: row.transfer_error ?? "",
         ripped: showRip && role === "buyer" ? rippedRows.map(toRip) : role === "seller" && rippedRows.length ? rippedRows.map(toRip) : null,
         checklist: role === "seller" ? (rippedRows.length ? rippedRows : sealed).map(toRip) : null,
         messages: messages.map((message) => ({
@@ -827,20 +831,12 @@ export const cancelDeal = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .handler(async ({ context, data: id }): Promise<{ ok: true } | ApiFail> => {
     const sql = await getSql();
-    const rows = await sql<{ pack_id: string }>`
-      update pack_orders set status = 'cancelled'
+    const rows = await sql<{ id: string }>`
+      select id from pack_orders
       where id = ${id} and status = 'committed' and (buyer_id = ${context.userId} or seller_id = ${context.userId})
-      returning pack_id
     `;
     if (!rows[0]) return fail("This deal can only be cancelled before it is marked paid.");
-    const held = await sql<{ wallet_cents: number; buyer_id: string }>`
-      select wallet_cents, buyer_id from pack_orders where id = ${id}
-    `;
-    if (held[0] && Number(held[0].wallet_cents) > 0) {
-      await restoreWallet(sql, held[0].buyer_id, Number(held[0].wallet_cents), id);
-      await sql`update pack_orders set wallet_cents = 0 where id = ${id}`;
-    }
-    await sql`update packs set status = 'open' where id = ${rows[0].pack_id} and status = 'held'`;
+    await abandonPackCheckout(sql, id);
     return { ok: true };
   });
 
@@ -906,7 +902,7 @@ function parseShip(input: unknown) {
 export const markShipped = createServerFn({ method: "POST" })
   .validator(parseShip)
   .middleware([authMiddleware])
-  .handler(async ({ context, data }): Promise<{ ok: true } | ApiFail> => {
+  .handler(async ({ context, data }): Promise<{ ok: true; transferError?: string } | ApiFail> => {
     if (data.carrier.length < 2) return fail("Name the carrier. You ship this, not RawVault.");
     if (data.tracking.length < 4) return fail("Add a tracking number.");
     const sql = await getSql();
@@ -926,18 +922,14 @@ export const markShipped = createServerFn({ method: "POST" })
       set reason = 'shipment', ref_id = ${data.orderId}, label = ${lockBadge("shipment")}
       where reason = 'pack' and ref_id = ${rows[0].pack_id}
     `;
-    try {
-      await releasePackFunds(sql, data.orderId);
-    } catch {
-      // Shipping still stands. The transfer can be retried from Stripe if the seller is not ready.
-    }
+    const transfer = await releasePackFunds(sql, data.orderId);
     if (priced[0]) {
       const share = shipPayout(n(priced[0].price_cents));
       await releaseEarning(sql, priced[0].seller_id, share.sellerCents, data.orderId, "Shipped with tracking");
       await settleShipFee(sql, data.orderId, share.platformCents);
       await releasePlatformFee(sql, data.orderId, "sale_fee");
     }
-    return { ok: true };
+    return transfer.ok ? { ok: true } : { ok: true, transferError: transfer.error };
   });
 
 export const markReceived = createServerFn({ method: "POST" })

@@ -6,7 +6,12 @@ export function stripeOn() {
   return Boolean(process.env.STRIPE_SECRET_KEY?.trim());
 }
 
-export async function stripe<T>(method: "GET" | "POST", path: string, params?: Record<string, string>): Promise<T> {
+export async function stripe<T>(
+  method: "GET" | "POST",
+  path: string,
+  params?: Record<string, string>,
+  extra?: { idempotencyKey?: string },
+): Promise<T> {
   const key = process.env.STRIPE_SECRET_KEY?.trim();
   if (!key) throw new Error("Stripe is not configured.");
   const url = new URL(`https://api.stripe.com/v1/${path}`);
@@ -18,6 +23,7 @@ export async function stripe<T>(method: "GET" | "POST", path: string, params?: R
     headers: {
       Authorization: `Bearer ${key}`,
       ...(method === "POST" ? { "Content-Type": "application/x-www-form-urlencoded" } : {}),
+      ...(extra?.idempotencyKey ? { "Idempotency-Key": extra.idempotencyKey } : {}),
     },
     body: method === "POST" ? new URLSearchParams(params ?? {}) : undefined,
   });

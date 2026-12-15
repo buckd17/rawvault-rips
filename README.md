@@ -49,12 +49,14 @@ Never commit these. The host injects `DATABASE_URL` and Better Auth secrets.
 | `EBAY_CLIENT_ID` | eBay Browse application id. Asking prices are context, not the value | eBay developer account |
 | `EBAY_CLIENT_SECRET` | eBay application secret | Same |
 | `EBAY_CAMPID` | Optional. Affiliate id lives in `src/lib/rawvault/affiliates.ts` until set | eBay Partner Network |
+| `RESEND_API_KEY` | Sends email verification through the Resend HTTP API. If unset, signup logs a warning and continues | Resend |
+| `EMAIL_FROM` | From address for that verification mail, for example `RawVault <verify@example.com>` | The domain you verify in Resend |
 
 Apple Pay and Google Pay appear in Stripe Checkout when the domain and the device allow them. Domain association is a Stripe Dashboard step. Google Play billing is not built.
 
 ## Webhooks
 
-- `POST /api/stripe` — `checkout.session.completed` (Pro, pack, deposit, card sale), `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.paid`, `invoice.payment_failed`, `account.updated`, `charge.dispute.created`, `charge.dispute.closed`. A win unfreezes funds back to pending or withdrawable. A loss reverses the credited amounts and marks the platform fee reversed. Deposits still use a 7-day hold.
+- `POST /api/stripe` — `checkout.session.completed` (Pro, pack, deposit, card sale), `checkout.session.expired` (returns a wallet hold, reopens the pack or listing, and cancels the unpaid deal), `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.paid`, `invoice.payment_failed`, `account.updated`, `charge.dispute.created`, `charge.dispute.closed`. A win unfreezes funds back to pending or withdrawable. A loss reverses the credited amounts and marks the platform fee reversed. Deposits still use a 7-day hold.
 - `POST /api/whop` — `membership.activated`, `membership.deactivated`, `membership.updated` (and `went_valid` / `went_invalid`). Signature is Standard Webhooks over the raw body.
 
 Use the deployed origin, for example `https://<host>/api/stripe`.

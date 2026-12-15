@@ -150,7 +150,40 @@ export async function spendWallet(sql: Sql, userId: string, cents: number, refId
     insert into wallet_ledger (id, user_id, bucket, amount_cents, kind, ref_id, note)
     values (${crypto.randomUUID()}, ${userId}, 'wallet', ${-use}, ${"spend:" + refId}, ${refId}, 'Paid from wallet')
   `;
+  await sql`
+    delete from wallet_ledger
+    where user_id = ${userId} and kind = 'checkout_refund' and ref_id = ${refId}
+  `;
   return use;
+}
+
+/**
+ * Put a checkout hold back once. The ledger row is the idempotency key, so a
+ * webhook retry and a second click cannot credit the wallet twice. The spend
+ * row is removed so a later attempt on the same deal can deduct again.
+ */
+export async function refundCheckoutWallet(sql: Sql, userId: string, cents: number, refId: string): Promise<boolean> {
+  if (cents <= 0 || !userId || !refId) return false;
+  await ensure(sql, userId);
+  const id = crypto.randomUUID();
+  const inserted = await sql<{ id: string }>`
+    insert into wallet_ledger (id, user_id, bucket, amount_cents, kind, ref_id, note)
+    values (${id}, ${userId}, 'wallet', ${cents}, 'checkout_refund', ${refId}, 'Checkout cancelled')
+    on conflict (user_id, kind, ref_id) do nothing
+    returning id
+  `;
+  if (!inserted[0]) return false;
+  try {
+    await sql`update wallets set balance_cents = balance_cents + ${cents} where user_id = ${userId}`;
+    await sql`
+      delete from wallet_ledger
+      where user_id = ${userId} and kind = ${"spend:" + refId} and ref_id = ${refId}
+    `;
+  } catch (error) {
+    await sql`delete from wallet_ledger where id = ${id}`;
+    throw error;
+  }
+  return true;
 }
 
 export async function restoreWallet(sql: Sql, userId: string, cents: number, refId: string) {
@@ -245,10 +278,16 @@ export const withdrawEarnings = createServerFn({ method: "POST" })
     `;
     const amount = cashAvailable(n(rows[0]?.balance_cents), n(rows[0]?.held_cents), n(rows[0]?.frozen_cents)).withdrawableCents;
     if (amount < 100) return { ok: false, error: "At least $1 must be free of the deposit hold and any dispute freeze." };
-    const account = await sql<{ account_id: string; payouts_enabled: boolean }>`
+    const account = await sql<{ account_id: string; payouts_enabled: boolean | string }>`
       select account_id, payouts_enabled from stripe_accounts where user_id = ${context.userId}
     `;
-    if (!account[0]?.account_id) return { ok: false, error: "Connect Stripe before you withdraw." };
+    const payoutsOn =
+      account[0]?.payouts_enabled === true ||
+      account[0]?.payouts_enabled === "t" ||
+      account[0]?.payouts_enabled === "true";
+    if (!account[0]?.account_id || !payoutsOn) {
+      return { ok: false, error: "Finish Stripe payout setup before you withdraw." };
+    }
     const id = crypto.randomUUID();
     const claimed = await sql<{ id: string }>`
       update wallets set balance_cents = balance_cents - ${amount}

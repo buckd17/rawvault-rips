@@ -132,6 +132,9 @@ function DealPage() {
               </p>
               <h1 className="mt-1 font-display text-5xl leading-tight">{deal.title}</h1>
               <p className="mt-2 text-sm tabular-nums">{money(deal.priceCents)}</p>
+              {deal.transferError ? (
+                <p className="mt-3 text-sm text-down">Stripe did not pay the seller. {deal.transferError}</p>
+              ) : null}
             </header>
             <section className="panel flex flex-col gap-2 p-4">
               <p className="text-xs tracking-widest text-faint uppercase">Paid in the app</p>
@@ -221,6 +224,7 @@ function DealPage() {
                   void run("ship", async () => {
                     const res = await markShipped({ data: { orderId: id, carrier, tracking, note } });
                     if (!res.ok) throw new Error(res.error);
+                    if (res.transferError) setError(`Stripe did not pay the seller. ${res.transferError}`);
                   });
                 }}
               >

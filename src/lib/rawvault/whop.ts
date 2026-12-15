@@ -3,6 +3,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { getSql, type Sql } from "@/lib/db";
 import { authMiddleware } from "@/lib/auth/middleware";
 import { setEntitlement } from "@/lib/rawvault/entitlements";
+import { emailIsVerified } from "@/lib/rawvault/creator-match";
 import { recordSubscription } from "@/lib/rawvault/platform-revenue";
 import { whopAmountCents } from "@/lib/rawvault/whop-amount";
 import type { ApiFail } from "@/lib/rawvault/types";
@@ -130,9 +131,12 @@ export async function upsertWhopGrant(sql: Sql, email: string, whopUser: string,
       active = excluded.active,
       updated_at = now()
   `;
-  const users = await sql<{ id: string }>`select id from "user" where lower(email) = ${normalized}`;
+  const users = await sql<{ id: string; verified: unknown }>`
+    select id, "emailVerified" as verified from "user" where lower(email) = ${normalized}
+  `;
   for (const user of users) {
-    await setEntitlement(sql, user.id, "whop", active, whopUser || membershipId || null);
+    const turnOn = active && emailIsVerified(user.verified);
+    await setEntitlement(sql, user.id, "whop", turnOn, whopUser || membershipId || null);
   }
 }
 
@@ -144,8 +148,12 @@ export async function applyStoredWhop(sql: Sql, userId: string, email: string) {
   `;
   const row = rows[0];
   if (!row) return;
+  const people = await sql<{ verified: unknown }>`
+    select "emailVerified" as verified from "user" where id = ${userId}
+  `;
   const active = row.active === true || row.active === ("t" as unknown) || String(row.active) === "true";
-  await setEntitlement(sql, userId, "whop", active, row.whop_user_id || row.membership_id);
+  const turnOn = active && emailIsVerified(people[0]?.verified);
+  await setEntitlement(sql, userId, "whop", turnOn, row.whop_user_id || row.membership_id);
 }
 
 export async function handleWhopWebhook(raw: string, headers: Headers) {
@@ -214,9 +222,12 @@ export const linkWhop = createServerFn({ method: "POST" })
   .handler(async ({ context }): Promise<{ ok: true; active: boolean } | ApiFail> => {
     if (!process.env.WHOP_API_KEY?.trim()) return fail("Whop linking needs WHOP_API_KEY.");
     const sql = await getSql();
-    const users = await sql<{ email: string | null }>`select email from "user" where id = ${context.userId}`;
+    const users = await sql<{ email: string | null; verified: unknown }>`
+      select email, "emailVerified" as verified from "user" where id = ${context.userId}
+    `;
     const email = users[0]?.email?.trim().toLowerCase() ?? "";
     if (!email) return fail("This account has no email to match against Whop.");
+    if (!emailIsVerified(users[0]?.verified)) return fail("Verify your email before Whop can turn on Pro.");
     try {
       const hit = await lookupWhopByEmail(email);
       if (!hit) return fail("No RawVault membership on Whop for this account's email.");
