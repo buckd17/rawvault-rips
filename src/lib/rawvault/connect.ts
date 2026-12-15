@@ -8,6 +8,7 @@ import { queuePlatformFee, recordSubscription } from "@/lib/rawvault/platform-re
 import { applyInvoiceFailed, applyProCheckout, applySubscription } from "@/lib/rawvault/billing";
 import { shipPayout } from "@/lib/rawvault/deal-math";
 import { clip } from "@/lib/rawvault/format";
+import { sellerTransferLegs } from "@/lib/rawvault/seller-transfer";
 import { stripe, stripeOn, verifyStripe } from "@/lib/rawvault/stripe";
 import type { ApiFail } from "@/lib/rawvault/types";
 
@@ -300,62 +301,104 @@ export async function refundPackCharge(paymentIntent: string, amountCents: numbe
   });
 }
 
-export async function transferOrderShare(sql: Sql, orderId: string, amountCents: number) {
-  const rows = await sql<{
-    seller_id: string;
-    stripe_charge: string | null;
-    stripe_transfer: string | null;
-  }>`
-    select seller_id, stripe_charge, stripe_transfer from pack_orders where id = ${orderId}
-  `;
-  const order = rows[0];
-  if (!order?.stripe_charge || order.stripe_transfer || amountCents < 1) return;
-  const seller = await sql<{ account_id: string }>`
-    select account_id from stripe_accounts where user_id = ${order.seller_id}
-  `;
-  if (!seller[0]?.account_id) return;
-  const transfer = await stripe<{ id: string }>("POST", "transfers", {
-    amount: String(amountCents),
-    currency: "usd",
-    destination: seller[0].account_id,
-    source_transaction: order.stripe_charge,
-    transfer_group: orderId,
-  });
-  await sql`update pack_orders set stripe_transfer = ${transfer.id}, seller_cents = ${amountCents} where id = ${orderId} and stripe_transfer is null`;
+export type TransferOutcome = { ok: true } | { ok: false; error: string };
+
+async function recordTransferError(sql: Sql, orderId: string, error: string) {
+  await sql`update pack_orders set transfer_error = ${error.slice(0, 500)} where id = ${orderId}`;
 }
 
-export async function releasePackFunds(sql: Sql, orderId: string) {
+/**
+ * Pay the seller's share. The card charge only covers price minus wallet, so
+ * a single source_transaction for 90% of the full price is rejected. The
+ * charge-sized piece stays on that charge; the wallet-funded piece moves
+ * from the platform balance. Failures are stored on the order.
+ */
+async function executeSellerTransfer(sql: Sql, orderId: string, sellerCents: number): Promise<TransferOutcome> {
   const rows = await sql<{
     seller_id: string;
     price_cents: number;
+    wallet_cents: number;
     stripe_charge: string | null;
     stripe_transfer: string | null;
-    status: string;
+    balance_transfer: string | null;
   }>`
-    select seller_id, price_cents, stripe_charge, stripe_transfer, status
+    select seller_id, price_cents, wallet_cents, stripe_charge, stripe_transfer, balance_transfer
     from pack_orders where id = ${orderId}
   `;
   const order = rows[0];
-  if (!order?.stripe_charge || order.stripe_transfer) return;
-  if (order.status === "sellback" || order.status === "cashout" || order.status === "cancelled" || order.status === "refunded") return;
-  const seller = await sql<{ account_id: string; payouts_enabled: boolean }>`
-    select account_id, payouts_enabled from stripe_accounts where user_id = ${order.seller_id}
+  if (!order?.stripe_charge || sellerCents < 1) return { ok: true };
+  const seller = await sql<{ account_id: string }>`
+    select account_id from stripe_accounts where user_id = ${order.seller_id}
   `;
-  if (!seller[0]?.account_id) return;
-  const amount = shipPayout(n(order.price_cents)).sellerCents;
-  if (amount < 1) return;
-  const transfer = await stripe<{ id: string }>("POST", "transfers", {
-    amount: String(amount),
-    currency: "usd",
-    destination: seller[0].account_id,
-    source_transaction: order.stripe_charge,
-    transfer_group: orderId,
-  });
-  await sql`
-    update pack_orders
-    set stripe_transfer = ${transfer.id}, seller_cents = ${amount}, platform_fee_cents = ${shipPayout(n(order.price_cents)).platformCents}
-    where id = ${orderId} and stripe_transfer is null
+  if (!seller[0]?.account_id) {
+    const error = "The seller has no Stripe Connect account, so the payout was not sent.";
+    await recordTransferError(sql, orderId, error);
+    return { ok: false, error };
+  }
+  const legs = sellerTransferLegs(n(order.price_cents), n(order.wallet_cents), sellerCents);
+  let sourceId = order.stripe_transfer;
+  let balanceId = order.balance_transfer;
+  let moved = 0;
+  for (const leg of legs) {
+    if (leg.sourceTransaction && sourceId) moved += leg.amountCents;
+    if (!leg.sourceTransaction && balanceId) moved += leg.amountCents;
+  }
+  try {
+    for (const leg of legs) {
+      if (leg.sourceTransaction && sourceId) continue;
+      if (!leg.sourceTransaction && balanceId) continue;
+      const params: Record<string, string> = {
+        amount: String(leg.amountCents),
+        currency: "usd",
+        destination: seller[0].account_id,
+        transfer_group: orderId,
+      };
+      if (leg.sourceTransaction) params.source_transaction = order.stripe_charge;
+      const transfer = await stripe<{ id: string }>("POST", "transfers", params, {
+        idempotencyKey: `transfer:${orderId}:${leg.sourceTransaction ? "source" : "balance"}`,
+      });
+      if (leg.sourceTransaction) {
+        sourceId = transfer.id;
+        await sql`update pack_orders set stripe_transfer = ${transfer.id} where id = ${orderId} and stripe_transfer is null`;
+      } else {
+        balanceId = transfer.id;
+        await sql`update pack_orders set balance_transfer = ${transfer.id} where id = ${orderId} and balance_transfer is null`;
+      }
+      moved += leg.amountCents;
+    }
+    await sql`update pack_orders set transfer_error = '', seller_cents = ${sellerCents} where id = ${orderId}`;
+    return { ok: true };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Stripe transfer failed.";
+    const note = moved > 0 ? `${message} ${moved} cents had already moved.` : message;
+    await recordTransferError(sql, orderId, note);
+    if (moved > 0) await sql`update pack_orders set seller_cents = ${moved} where id = ${orderId}`;
+    return { ok: false, error: note };
+  }
+}
+
+export async function transferOrderShare(sql: Sql, orderId: string, amountCents: number): Promise<TransferOutcome> {
+  return executeSellerTransfer(sql, orderId, amountCents);
+}
+
+export async function releasePackFunds(sql: Sql, orderId: string): Promise<TransferOutcome> {
+  const rows = await sql<{ price_cents: number; status: string }>`
+    select price_cents, status from pack_orders where id = ${orderId}
   `;
+  const order = rows[0];
+  if (!order) return { ok: true };
+  if (order.status === "sellback" || order.status === "cashout" || order.status === "cancelled" || order.status === "refunded") {
+    return { ok: true };
+  }
+  const share = shipPayout(n(order.price_cents));
+  const result = await executeSellerTransfer(sql, orderId, share.sellerCents);
+  if (result.ok) {
+    await sql`
+      update pack_orders set platform_fee_cents = ${share.platformCents}
+      where id = ${orderId} and transfer_error = ''
+    `;
+  }
+  return result;
 }
 
 export async function handleStripeWebhook(raw: string, signature: string | null) {
