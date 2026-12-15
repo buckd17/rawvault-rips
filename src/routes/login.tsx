@@ -19,6 +19,7 @@ function LoginPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   if (ready && !isPending && user) return <Navigate to="/" />;
@@ -26,6 +27,7 @@ function LoginPage() {
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
+    setNote(null);
     if (password.length < 8) {
       setError("Use at least 8 characters.");
       return;
@@ -89,10 +91,35 @@ function LoginPage() {
             />
           </Field>
           {error ? <p className="text-sm text-down">{error}</p> : null}
+          {note ? <p className="text-sm text-muted">{note}</p> : null}
           <Button type="submit" full disabled={busy}>
             {busy ? "Working…" : mode === "up" ? "Create account" : "Sign in"}
           </Button>
         </form>
+        <button
+          type="button"
+          className="text-sm text-muted"
+          disabled={busy}
+          onClick={() => {
+            setError(null);
+            setNote(null);
+            if (!email.includes("@")) {
+              setError("Enter your email, then resend the verification link.");
+              return;
+            }
+            setBusy(true);
+            void authClient
+              .sendVerificationEmail({ email, callbackURL: "/" })
+              .then((res) => {
+                if (res.error) setError(res.error.message ?? "Could not send the verification email.");
+                else setNote("Verification email sent. Open the link to confirm this address.");
+              })
+              .catch((err) => setError(errText(err)))
+              .finally(() => setBusy(false));
+          }}
+        >
+          Resend verification email
+        </button>
         <button
           type="button"
           className="text-sm text-muted"
